@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::process::Command;
+use std::thread;
 use std::time::Duration;
-use std::{fmt, thread};
+
+use serde::Serialize;
 
 use crate::hardware::{BoostKnob, HardwareInfo};
 use crate::{apply, sysfs};
@@ -252,6 +254,10 @@ pub fn extract_active_bracketed(raw: &str) -> String {
     raw.to_string()
 }
 
+fn fmt_opt<T>(val: Option<T>, fmt: impl FnOnce(T) -> String) -> String {
+    val.map_or_else(|| "N/A".to_string(), fmt)
+}
+
 pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
     let mut out = String::new();
     let profile_str = snap
@@ -274,13 +280,9 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
     }
     out.push_str("------------------------------------------------------------------------\n");
 
-    let bat_pct = snap
-        .battery_capacity_pct
-        .map_or_else(|| "N/A".to_string(), |c| format!("{c}%"));
+    let bat_pct = fmt_opt(snap.battery_capacity_pct, |c| format!("{c}%"));
     let bat_stat = snap.battery_status.as_deref().unwrap_or("N/A");
-    let bat_w = snap
-        .battery_power_w
-        .map_or_else(|| "N/A".to_string(), |w| format!("{w:.2} W"));
+    let bat_w = fmt_opt(snap.battery_power_w, |w| format!("{w:.2} W"));
     let bat_rem = snap
         .battery_remaining_hours
         .map_or_else(|| "-".to_string(), |h| format!("{h:.1} h"));
@@ -288,28 +290,16 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
         "Battery   : {bat_pct} ({bat_stat}) | Draw: {bat_w} | Est: {bat_rem}\n"
     ));
 
-    let apu_w = snap
-        .apu_power_w
-        .map_or_else(|| "N/A".to_string(), |w| format!("{w:.2} W"));
-    let cpu_t = snap
-        .cpu_temp_c
-        .map_or_else(|| "N/A".to_string(), |t| format!("{t:.1} C"));
-    let igpu_t = snap
-        .igpu_temp_c
-        .map_or_else(|| "N/A".to_string(), |t| format!("{t:.1} C"));
-    let igpu_mhz = snap
-        .igpu_freq_mhz
-        .map_or_else(|| "N/A".to_string(), |m| format!("{m:.0} MHz"));
+    let apu_w = fmt_opt(snap.apu_power_w, |w| format!("{w:.2} W"));
+    let cpu_t = fmt_opt(snap.cpu_temp_c, |t| format!("{t:.1} C"));
+    let igpu_t = fmt_opt(snap.igpu_temp_c, |t| format!("{t:.1} C"));
+    let igpu_mhz = fmt_opt(snap.igpu_freq_mhz, |m| format!("{m:.0} MHz"));
     out.push_str(&format!(
         "APU / iGPU: Pkg {apu_w} | CPU {cpu_t} | iGPU {igpu_t} @ {igpu_mhz}\n"
     ));
 
-    let fan1 = snap
-        .fan1_rpm
-        .map_or_else(|| "N/A".to_string(), |r| format!("{r} RPM"));
-    let fan2 = snap
-        .fan2_rpm
-        .map_or_else(|| "N/A".to_string(), |r| format!("{r} RPM"));
+    let fan1 = fmt_opt(snap.fan1_rpm, |r| format!("{r} RPM"));
+    let fan2 = fmt_opt(snap.fan2_rpm, |r| format!("{r} RPM"));
     let plat = snap.platform_profile.as_deref().unwrap_or("N/A");
     out.push_str(&format!(
         "Thermal   : Platform={plat} | Fan1={fan1} | Fan2={fan2}\n"
@@ -322,15 +312,9 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
         Some(false) => "off",
         None => "N/A",
     };
-    let avg_mhz = snap
-        .cpu_avg_cur_mhz
-        .map_or_else(|| "N/A".to_string(), |m| format!("{m:.0}"));
-    let min_mhz = snap
-        .cpu_min_khz
-        .map_or_else(|| "N/A".to_string(), |k| format!("{}", k / 1000));
-    let max_mhz = snap
-        .cpu_max_khz
-        .map_or_else(|| "N/A".to_string(), |k| format!("{}", k / 1000));
+    let avg_mhz = fmt_opt(snap.cpu_avg_cur_mhz, |m| format!("{m:.0}"));
+    let min_mhz = fmt_opt(snap.cpu_min_khz, |k| format!("{}", k / 1000));
+    let max_mhz = fmt_opt(snap.cpu_max_khz, |k| format!("{}", k / 1000));
     out.push_str(&format!(
         "CPU       : {gov} / EPP={epp} | boost={boost} | {avg_mhz} MHz (bounds {min_mhz}..{max_mhz})\n"
     ));
@@ -364,100 +348,68 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
     out
 }
 
+#[derive(Serialize)]
+struct SnapshotJson<'a> {
+    machine_name: &'a str,
+    has_dgpu: bool,
+    dgpu_name: Option<&'a str>,
+    igpu_name: Option<&'a str>,
+    active_profile: Option<&'a str>,
+    profile_source: Option<&'a str>,
+    active_workload: Option<&'a str>,
+    ac_online: Option<bool>,
+    battery_status: Option<&'a str>,
+    battery_capacity_pct: Option<u64>,
+    battery_power_w: Option<f64>,
+    battery_remaining_hours: Option<f64>,
+    apu_power_w: Option<f64>,
+    cpu_temp_c: Option<f64>,
+    platform_profile: Option<&'a str>,
+    cpu_epp: Option<&'a str>,
+    cpu_boost: Option<bool>,
+    cpu_avg_cur_mhz: Option<f64>,
+    fan1_rpm: Option<u64>,
+    fan2_rpm: Option<u64>,
+    dgpu_power_state: Option<&'a str>,
+    dgpu_runtime_status: Option<&'a str>,
+    dgpu_smi_power_w: Option<f64>,
+    dgpu_smi_pstate: Option<&'a str>,
+    pcie_aspm: Option<&'a str>,
+}
+
+fn round2(val: Option<f64>) -> Option<f64> {
+    val.map(|n| (n * 100.0).round() / 100.0)
+}
+
 pub fn format_snapshot_json(snap: &TelemetrySnapshot) -> String {
-    let mut entries = Vec::new();
-    entries.push(json_opt_str("machine_name", Some(&snap.machine_name)));
-    entries.push(json_opt_display("has_dgpu", Some(snap.has_dgpu)));
-    entries.push(json_opt_str("dgpu_name", snap.dgpu_name.as_deref()));
-    entries.push(json_opt_str("igpu_name", snap.igpu_name.as_deref()));
-    entries.push(json_opt_str(
-        "active_profile",
-        snap.active_profile.as_deref(),
-    ));
-    entries.push(json_opt_str(
-        "profile_source",
-        snap.profile_source.as_deref(),
-    ));
-    entries.push(json_opt_str(
-        "active_workload",
-        snap.active_workload.as_deref(),
-    ));
-    entries.push(json_opt_display("ac_online", snap.ac_online));
-    entries.push(json_opt_str(
-        "battery_status",
-        snap.battery_status.as_deref(),
-    ));
-    entries.push(json_opt_display(
-        "battery_capacity_pct",
-        snap.battery_capacity_pct,
-    ));
-    entries.push(json_opt_f64("battery_power_w", snap.battery_power_w));
-    entries.push(json_opt_f64(
-        "battery_remaining_hours",
-        snap.battery_remaining_hours,
-    ));
-    entries.push(json_opt_f64("apu_power_w", snap.apu_power_w));
-    entries.push(json_opt_f64("cpu_temp_c", snap.cpu_temp_c));
-    entries.push(json_opt_str(
-        "platform_profile",
-        snap.platform_profile.as_deref(),
-    ));
-    entries.push(json_opt_str("cpu_epp", snap.cpu_epp.as_deref()));
-    entries.push(json_opt_display("cpu_boost", snap.cpu_boost));
-    entries.push(json_opt_f64("cpu_avg_cur_mhz", snap.cpu_avg_cur_mhz));
-    entries.push(json_opt_display("fan1_rpm", snap.fan1_rpm));
-    entries.push(json_opt_display("fan2_rpm", snap.fan2_rpm));
-    entries.push(json_opt_str(
-        "dgpu_power_state",
-        snap.dgpu_power_state.as_deref(),
-    ));
-    entries.push(json_opt_str(
-        "dgpu_runtime_status",
-        snap.dgpu_runtime_status.as_deref(),
-    ));
-    entries.push(json_opt_f64("dgpu_smi_power_w", snap.dgpu_smi_power_w));
-    entries.push(json_opt_str(
-        "dgpu_smi_pstate",
-        snap.dgpu_smi_pstate.as_deref(),
-    ));
-    entries.push(json_opt_str("pcie_aspm", snap.pcie_aspm.as_deref()));
-    format!("{{\n  {}\n}}", entries.join(",\n  "))
-}
-
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn json_opt_str(key: &str, val: Option<&str>) -> String {
-    match val {
-        Some(s) => format!("\"{key}\": \"{}\"", json_escape(s)),
-        None => format!("\"{key}\": null"),
-    }
-}
-
-fn json_opt_display<T: fmt::Display>(key: &str, val: Option<T>) -> String {
-    match val {
-        Some(v) => format!("\"{key}\": {v}"),
-        None => format!("\"{key}\": null"),
-    }
-}
-
-fn json_opt_f64(key: &str, val: Option<f64>) -> String {
-    match val {
-        Some(n) => format!("\"{key}\": {n:.2}"),
-        None => format!("\"{key}\": null"),
-    }
+    let payload = SnapshotJson {
+        machine_name: &snap.machine_name,
+        has_dgpu: snap.has_dgpu,
+        dgpu_name: snap.dgpu_name.as_deref(),
+        igpu_name: snap.igpu_name.as_deref(),
+        active_profile: snap.active_profile.as_deref(),
+        profile_source: snap.profile_source.as_deref(),
+        active_workload: snap.active_workload.as_deref(),
+        ac_online: snap.ac_online,
+        battery_status: snap.battery_status.as_deref(),
+        battery_capacity_pct: snap.battery_capacity_pct,
+        battery_power_w: round2(snap.battery_power_w),
+        battery_remaining_hours: round2(snap.battery_remaining_hours),
+        apu_power_w: round2(snap.apu_power_w),
+        cpu_temp_c: round2(snap.cpu_temp_c),
+        platform_profile: snap.platform_profile.as_deref(),
+        cpu_epp: snap.cpu_epp.as_deref(),
+        cpu_boost: snap.cpu_boost,
+        cpu_avg_cur_mhz: round2(snap.cpu_avg_cur_mhz),
+        fan1_rpm: snap.fan1_rpm,
+        fan2_rpm: snap.fan2_rpm,
+        dgpu_power_state: snap.dgpu_power_state.as_deref(),
+        dgpu_runtime_status: snap.dgpu_runtime_status.as_deref(),
+        dgpu_smi_power_w: round2(snap.dgpu_smi_power_w),
+        dgpu_smi_pstate: snap.dgpu_smi_pstate.as_deref(),
+        pcie_aspm: snap.pcie_aspm.as_deref(),
+    };
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
 pub fn run_watch(interval_secs: u64, hw: &HardwareInfo) {

@@ -16,6 +16,7 @@ use std::process::Command;
 use std::{env, fs, process};
 
 use clap::Parser;
+use serde::Serialize;
 
 use crate::apply::{ApplyContext, ApplySource, AutoDecision, ForceMode, NotifyMode};
 use crate::cli::{Cli, CommandKind};
@@ -397,40 +398,34 @@ fn format_hw_info_human(hw: &HardwareInfo) -> String {
     out
 }
 
+#[derive(Serialize)]
+struct HwInfoJson<'a> {
+    machine_name: &'a str,
+    cpu_vendor: &'a str,
+    cpu_model: &'a str,
+    igpu: Option<String>,
+    dgpu: Option<String>,
+    internal_output: &'a str,
+    internal_refresh_rates: &'a [u32],
+}
+
 fn format_hw_info_json(hw: &HardwareInfo) -> String {
-    let igpu_json = hw.igpu.as_ref().map_or_else(
-        || "null".to_string(),
-        |g| {
-            format!(
-                "\"{} ({})\"",
-                telemetry::json_escape(&g.display_name),
-                telemetry::json_escape(&g.pci_addr)
-            )
-        },
-    );
-    let dgpu_json = hw.dgpu.as_ref().map_or_else(
-        || "null".to_string(),
-        |d| {
-            format!(
-                "\"{} ({})\"",
-                telemetry::json_escape(&d.gpu.display_name),
-                telemetry::json_escape(&d.gpu.pci_addr)
-            )
-        },
-    );
-    let rates_json: Vec<String> = hw
-        .internal_refresh_rates
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    format!(
-        "{{\n  \"machine_name\": \"{}\",\n  \"cpu_vendor\": \"{}\",\n  \"cpu_model\": \"{}\",\n  \"igpu\": {igpu_json},\n  \"dgpu\": {dgpu_json},\n  \"internal_output\": \"{}\",\n  \"internal_refresh_rates\": [{}]\n}}",
-        telemetry::json_escape(&hw.machine_name),
-        hw.cpu_vendor.as_str(),
-        telemetry::json_escape(&hw.cpu_model),
-        telemetry::json_escape(hw.internal_output.as_deref().unwrap_or("eDP-1")),
-        rates_json.join(", ")
-    )
+    let payload = HwInfoJson {
+        machine_name: &hw.machine_name,
+        cpu_vendor: hw.cpu_vendor.as_str(),
+        cpu_model: &hw.cpu_model,
+        igpu: hw
+            .igpu
+            .as_ref()
+            .map(|g| format!("{} ({})", g.display_name, g.pci_addr)),
+        dgpu: hw
+            .dgpu
+            .as_ref()
+            .map(|d| format!("{} ({})", d.gpu.display_name, d.gpu.pci_addr)),
+        internal_output: hw.internal_output.as_deref().unwrap_or("eDP-1"),
+        internal_refresh_rates: &hw.internal_refresh_rates,
+    };
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn prompt_refresh_rates(hw: &HardwareInfo) -> Result<RefreshRateSelection, PwrctlError> {
@@ -509,41 +504,56 @@ fn prompt_refresh_rates(hw: &HardwareInfo) -> Result<RefreshRateSelection, Pwrct
     })
 }
 
+#[derive(Serialize)]
+struct ListEntryJson<'a> {
+    name: &'a str,
+    target: &'a str,
+    description: &'a str,
+}
+
+#[derive(Serialize)]
+struct ListGroupJson<'a> {
+    id: &'a str,
+    label: &'a str,
+    path: &'a str,
+    is_primary: bool,
+    error: Option<&'a str>,
+    profiles: Vec<ListEntryJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct ListJson<'a> {
+    ac_profile: &'a str,
+    bat_profile: &'a str,
+    groups: Vec<ListGroupJson<'a>>,
+}
+
 fn format_list_json(catalog: &config::ProfileCatalog) -> String {
-    let cfg = &catalog.config;
-    let mut group_json = Vec::new();
-
-    for group in &catalog.groups {
-        let mut items_json = Vec::new();
-        for entry in &group.profiles {
-            let desc = entry.profile.description.as_deref().unwrap_or("");
-            items_json.push(format!(
-                "{{\"name\": \"{}\", \"target\": \"{}\", \"description\": \"{}\"}}",
-                telemetry::json_escape(&entry.name),
-                telemetry::json_escape(&entry.target),
-                telemetry::json_escape(desc)
-            ));
-        }
-        let err_json = group.error.as_deref().map_or_else(
-            || "null".to_string(),
-            |e| format!("\"{}\"", telemetry::json_escape(e)),
-        );
-        group_json.push(format!(
-            "{{\"id\": \"{}\", \"label\": \"{}\", \"path\": \"{}\", \"is_primary\": {}, \"error\": {err_json}, \"profiles\": [{}]}}",
-            telemetry::json_escape(&group.id),
-            telemetry::json_escape(&group.label),
-            telemetry::json_escape(&group.path),
-            group.is_primary,
-            items_json.join(", ")
-        ));
-    }
-
-    format!(
-        "{{\n  \"ac_profile\": \"{}\",\n  \"bat_profile\": \"{}\",\n  \"groups\": [{}]\n}}",
-        telemetry::json_escape(&cfg.auto.ac_profile),
-        telemetry::json_escape(&cfg.auto.bat_profile),
-        group_json.join(", "),
-    )
+    let payload = ListJson {
+        ac_profile: &catalog.config.auto.ac_profile,
+        bat_profile: &catalog.config.auto.bat_profile,
+        groups: catalog
+            .groups
+            .iter()
+            .map(|group| ListGroupJson {
+                id: &group.id,
+                label: &group.label,
+                path: &group.path,
+                is_primary: group.is_primary,
+                error: group.error.as_deref(),
+                profiles: group
+                    .profiles
+                    .iter()
+                    .map(|entry| ListEntryJson {
+                        name: &entry.name,
+                        target: &entry.target,
+                        description: entry.profile.description.as_deref().unwrap_or(""),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn is_effective_root() -> bool {
