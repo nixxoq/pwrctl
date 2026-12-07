@@ -4,7 +4,7 @@ use std::{env, fs};
 
 use crate::error::PwrctlError;
 use crate::hardware::HardwareInfo;
-use crate::sysfs::{ApplyMode, KnobOutcome, KnobReport};
+use crate::sysfs::{ApplyMode, KnobReport};
 
 const WM_HOOK_PATH: &str = "/usr/local/lib/pwrctl/wm-hook.sh";
 
@@ -86,30 +86,15 @@ pub fn run_wm_hook(args: &[&str], mode: ApplyMode) -> KnobReport {
     let val = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
 
     if !Path::new(WM_HOOK_PATH).exists() {
-        return KnobReport {
-            target,
-            value: val,
-            outcome: KnobOutcome::Skipped,
-            detail: Some(format!("{WM_HOOK_PATH} not installed")),
-        };
+        return KnobReport::skipped(target, val, format!("{WM_HOOK_PATH} not installed"));
     }
 
     if mode == ApplyMode::DryRun {
-        return KnobReport {
-            target,
-            value: val,
-            outcome: KnobOutcome::DryRun,
-            detail: None,
-        };
+        return KnobReport::dry_run(target, val, None);
     }
 
     let Some(session) = discover_wayland_session() else {
-        return KnobReport {
-            target,
-            value: val,
-            outcome: KnobOutcome::Skipped,
-            detail: Some("no active Wayland session found".to_string()),
-        };
+        return KnobReport::skipped(target, val, "no active Wayland session found");
     };
 
     let current_user = env::var("USER").unwrap_or_default();
@@ -137,36 +122,18 @@ pub fn run_wm_hook(args: &[&str], mode: ApplyMode) -> KnobReport {
     match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            KnobReport {
-                target,
-                value: val,
-                outcome: KnobOutcome::Applied,
-                detail: if stdout.is_empty() {
-                    None
-                } else {
-                    Some(stdout)
-                },
-            }
+            KnobReport::applied(target, val, (!stdout.is_empty()).then_some(stdout))
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            KnobReport {
-                target,
-                value: val,
-                outcome: KnobOutcome::Warning,
-                detail: Some(if stderr.is_empty() {
-                    format!("exit {}", out.status)
-                } else {
-                    stderr
-                }),
-            }
+            let detail = if stderr.is_empty() {
+                format!("exit {}", out.status)
+            } else {
+                stderr
+            };
+            KnobReport::warning(target, val, detail)
         }
-        Err(err) => KnobReport {
-            target,
-            value: val,
-            outcome: KnobOutcome::Warning,
-            detail: Some(err.to_string()),
-        },
+        Err(err) => KnobReport::warning(target, val, err.to_string()),
     }
 }
 

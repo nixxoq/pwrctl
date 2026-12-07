@@ -221,13 +221,7 @@ fn detect_intel_rapl() -> Option<PathBuf> {
 fn detect_power_supplies() -> (Option<PathBuf>, Option<PathBuf>) {
     let mut ac = None;
     let mut bat = None;
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return (None, None);
-    };
-    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    dirs.sort();
-
-    for dir in dirs {
+    for dir in sysfs::list_sorted_dir(Path::new("/sys/class/power_supply")) {
         match sysfs::read_trimmed(&dir.join("type")).as_deref() {
             Some("Mains") if ac.is_none() => ac = Some(dir),
             Some("Battery") if bat.is_none() => bat = Some(dir),
@@ -490,20 +484,14 @@ fn detect_internal_refresh_rates(output_name: Option<&str>) -> Vec<u32> {
 }
 
 fn read_internal_edid(output_name: &str) -> Option<Vec<u8>> {
-    let entries = fs::read_dir("/sys/class/drm").ok()?;
     let suffix = format!("-{output_name}");
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.starts_with("card") && name.ends_with(&suffix))
-        })
-        .collect();
-    dirs.sort();
-    for dir in dirs {
-        if let Ok(bytes) = fs::read(dir.join("edid"))
+    for dir in sysfs::list_sorted_dir(Path::new("/sys/class/drm")) {
+        let is_match = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("card") && name.ends_with(&suffix));
+        if is_match
+            && let Ok(bytes) = fs::read(dir.join("edid"))
             && !bytes.is_empty()
         {
             return Some(bytes);
@@ -649,10 +637,9 @@ fn detect_apu_power_hwmon() -> Option<PathBuf> {
 }
 
 fn detect_fan_hwmon() -> Option<PathBuf> {
-    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
-    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    dirs.sort();
-    dirs.into_iter().find(|d| d.join("fan1_input").exists())
+    sysfs::list_sorted_dir(Path::new("/sys/class/hwmon"))
+        .into_iter()
+        .find(|d| d.join("fan1_input").exists())
 }
 
 #[cfg(test)]

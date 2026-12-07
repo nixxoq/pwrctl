@@ -23,6 +23,81 @@ pub struct KnobReport {
     pub detail: Option<String>,
 }
 
+impl KnobReport {
+    pub fn applied(
+        target: impl Into<String>,
+        value: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            target: target.into(),
+            value: value.into(),
+            outcome: KnobOutcome::Applied,
+            detail,
+        }
+    }
+
+    pub fn dry_run(
+        target: impl Into<String>,
+        value: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            target: target.into(),
+            value: value.into(),
+            outcome: KnobOutcome::DryRun,
+            detail,
+        }
+    }
+
+    pub fn skipped(
+        target: impl Into<String>,
+        value: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            target: target.into(),
+            value: value.into(),
+            outcome: KnobOutcome::Skipped,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn warning(
+        target: impl Into<String>,
+        value: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            target: target.into(),
+            value: value.into(),
+            outcome: KnobOutcome::Warning,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn for_mode(
+        mode: ApplyMode,
+        target: impl Into<String>,
+        value: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
+        match mode {
+            ApplyMode::DryRun => Self::dry_run(target, value, detail),
+            ApplyMode::Live => Self::applied(target, value, detail),
+        }
+    }
+}
+
+pub fn list_sorted_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    dirs
+}
+
 pub fn read_trimmed(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
@@ -38,98 +113,49 @@ pub fn read_i64(path: &Path) -> Option<i64> {
 pub fn write_sysfs(path: &Path, value: &str, mode: ApplyMode) -> KnobReport {
     let target = path.display().to_string();
     if !path.exists() {
-        return KnobReport {
-            target,
-            value: value.to_string(),
-            outcome: KnobOutcome::Skipped,
-            detail: Some("sysfs path does not exist".to_string()),
-        };
+        return KnobReport::skipped(target, value, "sysfs path does not exist");
     }
-
     if mode == ApplyMode::DryRun {
-        return KnobReport {
-            target,
-            value: value.to_string(),
-            outcome: KnobOutcome::DryRun,
-            detail: None,
-        };
+        return KnobReport::dry_run(target, value, None);
     }
-
     match fs::write(path, value) {
-        Ok(()) => KnobReport {
-            target,
-            value: value.to_string(),
-            outcome: KnobOutcome::Applied,
-            detail: None,
-        },
-        Err(err) => KnobReport {
-            target,
-            value: value.to_string(),
-            outcome: KnobOutcome::Warning,
-            detail: Some(err.to_string()),
-        },
+        Ok(()) => KnobReport::applied(target, value, None),
+        Err(err) => KnobReport::warning(target, value, err.to_string()),
     }
 }
 
 pub fn find_platform_profile_path() -> Option<PathBuf> {
-    let class_dir = Path::new("/sys/class/platform-profile");
-    if let Ok(entries) = fs::read_dir(class_dir) {
-        let mut candidates = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path().join("profile");
-            if p.exists() {
-                candidates.push(p);
-            }
-        }
-        candidates.sort();
-        if let Some(first) = candidates.into_iter().next() {
-            return Some(first);
-        }
+    let first = list_sorted_dir(Path::new("/sys/class/platform-profile"))
+        .into_iter()
+        .map(|p| p.join("profile"))
+        .find(|p| p.exists());
+    if first.is_some() {
+        return first;
     }
 
     let acpi_path = PathBuf::from("/sys/firmware/acpi/platform_profile");
-    if acpi_path.exists() {
-        return Some(acpi_path);
-    }
-    None
+    acpi_path.exists().then_some(acpi_path)
 }
 
 pub fn find_hwmon_by_name(target_name: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        dirs.push(entry.path());
-    }
-    dirs.sort();
-
-    dirs.into_iter()
+    list_sorted_dir(Path::new("/sys/class/hwmon"))
+        .into_iter()
         .find(|dir| read_trimmed(&dir.join("name")).as_deref() == Some(target_name))
 }
 
 pub fn find_edp_abm_path() -> Option<PathBuf> {
-    let entries = fs::read_dir("/sys/class/drm").ok()?;
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().contains("-eDP-") {
-            dirs.push(entry.path());
-        }
-    }
-    dirs.sort();
-
-    for dir in dirs {
-        let abm = dir.join("amdgpu/panel_power_savings");
-        if abm.exists() {
-            return Some(abm);
-        }
-    }
-    None
+    list_sorted_dir(Path::new("/sys/class/drm"))
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains("-eDP-"))
+        })
+        .map(|p| p.join("amdgpu/panel_power_savings"))
+        .find(|abm| abm.exists())
 }
 
 pub fn find_backlight_dir() -> Option<PathBuf> {
-    let entries = fs::read_dir("/sys/class/backlight").ok()?;
-    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    dirs.sort();
+    let dirs = list_sorted_dir(Path::new("/sys/class/backlight"));
     dirs.iter()
         .find(|dir| read_trimmed(&dir.join("type")).as_deref() == Some("raw"))
         .cloned()
