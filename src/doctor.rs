@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use crate::config::{DEFAULT_CONFIG_PATH, resolve_user_config_dir};
@@ -14,13 +15,13 @@ pub enum CheckLevel {
 
 #[derive(Debug, Clone)]
 pub struct DiagnosticCheck {
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub level: CheckLevel,
-    pub message: String,
+    pub message: Cow<'static, str>,
 }
 
 impl DiagnosticCheck {
-    fn pass(name: impl Into<String>, message: impl Into<String>) -> Self {
+    fn pass(name: impl Into<Cow<'static, str>>, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             name: name.into(),
             level: CheckLevel::Pass,
@@ -28,7 +29,7 @@ impl DiagnosticCheck {
         }
     }
 
-    fn warn(name: impl Into<String>, message: impl Into<String>) -> Self {
+    fn warn(name: impl Into<Cow<'static, str>>, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             name: name.into(),
             level: CheckLevel::Warn,
@@ -82,7 +83,11 @@ fn systemctl_unit_state(unit: &str) -> (String, String) {
     )
 }
 
-fn check_conflicting_service(service: &str, reason: &str, checks: &mut Vec<DiagnosticCheck>) {
+fn check_conflicting_service(
+    service: &'static str,
+    reason: &str,
+    checks: &mut Vec<DiagnosticCheck>,
+) {
     let (active, enabled) = systemctl_unit_state(service);
 
     if active == "active" || enabled == "enabled" {
@@ -132,10 +137,10 @@ fn check_dgpu_rtd3(
         ));
     } else {
         let holders = apply::find_dgpu_holders(hw);
-        let holder_msg = if holders.is_empty() {
-            "no open GPU handles visible to current user".to_string()
+        let holder_msg: Cow<'static, str> = if holders.is_empty() {
+            Cow::Borrowed("no open GPU handles visible to current user")
         } else {
-            format!("held open by: {}", apply::format_holders(&holders))
+            Cow::Owned(format!("held open by: {}", apply::format_holders(&holders)))
         };
         checks.push(DiagnosticCheck::warn(
             format!("{} Runtime State", dgpu.gpu.display_name),
@@ -160,13 +165,13 @@ fn check_nvidia_params(checks: &mut Vec<DiagnosticCheck>) {
     let mut s0ix = None;
     for line in raw.lines() {
         if let Some(v) = line.strip_prefix("DynamicPowerManagement:") {
-            dpm = Some(v.trim().to_string());
+            dpm = Some(v.trim());
         } else if let Some(v) = line.strip_prefix("EnableS0ixPowerManagement:") {
-            s0ix = Some(v.trim().to_string());
+            s0ix = Some(v.trim());
         }
     }
-    let dpm_val = dpm.as_deref().unwrap_or("?");
-    let s0ix_val = s0ix.as_deref().unwrap_or("?");
+    let dpm_val = dpm.unwrap_or("?");
+    let s0ix_val = s0ix.unwrap_or("?");
     if (dpm_val == "2" || dpm_val == "3") && s0ix_val == "1" {
         checks.push(DiagnosticCheck::pass(
             "NVIDIA RTD3 / S0ix",
@@ -203,18 +208,24 @@ fn check_cpu_driver(hw: &HardwareInfo, checks: &mut Vec<DiagnosticCheck>) {
         "/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver",
     ))
     .unwrap_or_else(|| "unknown".to_string());
-    let detail = match hw.cpu_vendor {
+    let pstate = match hw.cpu_vendor {
         CpuVendor::Amd => Some(("amd_pstate", "/sys/devices/system/cpu/amd_pstate/status")),
         CpuVendor::Intel => Some((
             "intel_pstate",
             "/sys/devices/system/cpu/intel_pstate/status",
         )),
         CpuVendor::Unknown => None,
-    }
-    .map_or(driver.clone(), |(label, path)| {
-        let status = sysfs::read_trimmed(Path::new(path)).unwrap_or_else(|| "unknown".to_string());
-        format!("{driver} ({label}={status})")
-    });
+    };
+    let detail = match pstate {
+        Some((label, path)) => {
+            let status = sysfs::read_trimmed(Path::new(path));
+            format!(
+                "{driver} ({label}={})",
+                status.as_deref().unwrap_or("unknown")
+            )
+        }
+        None => driver,
+    };
     checks.push(DiagnosticCheck::pass("CPU Scaling Driver", detail));
 }
 
@@ -298,27 +309,24 @@ fn check_config_layers(config_path: &Path, hw: &HardwareInfo, checks: &mut Vec<D
     let user_toml = user_dir.as_ref().map(|d| d.join("profiles.toml"));
     let user_dropin = user_dir.as_ref().map(|d| d.join("profiles.d"));
 
-    let mut expected: Vec<(PathBuf, &str)> = vec![
-        (PathBuf::from(DEFAULT_CONFIG_PATH), "System config"),
+    let mut expected: Vec<(&Path, &'static str)> = vec![
+        (Path::new(DEFAULT_CONFIG_PATH), "System config"),
         (
-            PathBuf::from("/etc/systemd/system/pwrctl-auto.service"),
+            Path::new("/etc/systemd/system/pwrctl-auto.service"),
             "systemd auto unit",
         ),
         (
-            PathBuf::from("/etc/systemd/system/pwrctl-auto.timer"),
+            Path::new("/etc/systemd/system/pwrctl-auto.timer"),
             "systemd auto timer",
         ),
-        (
-            PathBuf::from("/etc/udev/rules.d/80-pwrctl.rules"),
-            "udev rules",
-        ),
+        (Path::new("/etc/udev/rules.d/80-pwrctl.rules"), "udev rules"),
     ];
     if config_path != Path::new(DEFAULT_CONFIG_PATH) {
-        expected.insert(0, (config_path.to_path_buf(), "Explicit config"));
+        expected.insert(0, (config_path, "Explicit config"));
     }
     if hw.dgpu.as_ref().is_some_and(|d| d.is_nvidia) {
         expected.push((
-            PathBuf::from("/etc/modprobe.d/99-pwrctl-nvidia.conf"),
+            Path::new("/etc/modprobe.d/99-pwrctl-nvidia.conf"),
             "NVIDIA RTD3/S0ix modprobe",
         ));
     }
@@ -335,10 +343,10 @@ fn check_config_layers(config_path: &Path, hw: &HardwareInfo, checks: &mut Vec<D
     }
 
     if let Some(u_toml) = user_toml {
-        let msg = if u_toml.exists() {
-            u_toml.display().to_string()
+        let msg: Cow<'static, str> = if u_toml.exists() {
+            Cow::Owned(u_toml.display().to_string())
         } else {
-            "not created yet (optional: run 'pwrctl init-config')".to_string()
+            Cow::Borrowed("not created yet (optional: run 'pwrctl init-config')")
         };
         checks.push(DiagnosticCheck::pass("User config", msg));
     }

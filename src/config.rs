@@ -225,30 +225,25 @@ pub struct DGpuConfig {
     pub pci_remove_on_fail: Option<bool>,
 }
 
-pub fn default_protected_processes() -> Vec<String> {
-    [
-        "umbriel",
-        "niri",
-        "Hyprland",
-        "sway",
-        "swaybg",
-        "kwin_wayland",
-        "gnome-shell",
-        "Xwayland",
-        "Xorg",
-        "noctalia",
-        "systemd",
-        "systemd-logind",
-        "seatd",
-        "dbus-daemon",
-        "dbus-broker",
-        "pipewire",
-        "wireplumber",
-    ]
-    .into_iter()
-    .map(ToString::to_string)
-    .collect()
-}
+pub const DEFAULT_PROTECTED_PROCESSES: &[&str] = &[
+    "umbriel",
+    "niri",
+    "Hyprland",
+    "sway",
+    "swaybg",
+    "kwin_wayland",
+    "gnome-shell",
+    "Xwayland",
+    "Xorg",
+    "noctalia",
+    "systemd",
+    "systemd-logind",
+    "seatd",
+    "dbus-daemon",
+    "dbus-broker",
+    "pipewire",
+    "wireplumber",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemConfig {
@@ -1387,7 +1382,7 @@ mod tests {
             cpu_max_khz: Some(4_800_000),
             cpu_lowest_nonlinear_khz: Some(800_000),
             boost_knob: None,
-            intel_rapl_dir: Some(PathBuf::from("/sys/class/powercap/intel-rapl:0")),
+            intel_rapl_dir: Some(Path::new("/sys/class/powercap/intel-rapl:0")),
             ac_supply_path: None,
             battery_supply_path: None,
             igpu: Some(GpuDevice {

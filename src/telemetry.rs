@@ -1,3 +1,4 @@
+use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -15,7 +16,7 @@ pub struct TelemetrySnapshot {
     dgpu_name: Option<String>,
     igpu_name: Option<String>,
     active_profile: Option<String>,
-    profile_source: Option<String>,
+    profile_source: Option<&'static str>,
     active_workload: Option<String>,
     ac_online: Option<bool>,
     battery_status: Option<String>,
@@ -74,9 +75,9 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
     let cpu0 = Path::new("/sys/devices/system/cpu/cpu0/cpufreq");
     let cpu_governor = sysfs::read_trimmed(&cpu0.join("scaling_governor"));
     let cpu_epp = sysfs::read_trimmed(&cpu0.join("energy_performance_preference"));
-    let cpu_boost = hw.boost_knob.as_ref().and_then(|knob| match knob {
-        BoostKnob::AmdBoost(p) => sysfs::read_trimmed(p).map(|v| v == "1"),
-        BoostKnob::IntelNoTurbo(p) => sysfs::read_trimmed(p).map(|v| v == "0"),
+    let cpu_boost = hw.boost_knob.and_then(|knob| match knob {
+        BoostKnob::AmdBoost => sysfs::read_trimmed(knob.path()).map(|v| v == "1"),
+        BoostKnob::IntelNoTurbo => sysfs::read_trimmed(knob.path()).map(|v| v == "0"),
     });
     let cpu_min_khz = sysfs::read_u64(&cpu0.join("scaling_min_freq"));
     let cpu_max_khz = sysfs::read_u64(&cpu0.join("scaling_max_freq"));
@@ -137,7 +138,7 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
     };
 
     let pcie_aspm = sysfs::read_trimmed(Path::new("/sys/module/pcie_aspm/parameters/policy"))
-        .map(|raw| extract_active_bracketed(&raw));
+        .map(|raw| extract_active_bracketed(&raw).to_string());
     let audio_power_save =
         sysfs::read_trimmed(Path::new("/sys/module/snd_hda_intel/parameters/power_save"));
 
@@ -147,7 +148,7 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
         dgpu_name: hw.dgpu.as_ref().map(|d| d.gpu.display_name.clone()),
         igpu_name: hw.igpu.as_ref().map(|g| g.display_name.clone()),
         active_profile: state.as_ref().map(|s| s.active_profile.clone()),
-        profile_source: state.as_ref().map(|s| s.source.as_str().to_string()),
+        profile_source: state.as_ref().map(|s| s.source.as_str()),
         active_workload: state.and_then(|s| s.active_workload),
         ac_online,
         battery_status,
@@ -245,65 +246,84 @@ fn parse_nvidia_smi_csv(line: &str) -> (Option<f64>, Option<String>) {
     (power, pstate)
 }
 
-pub fn extract_active_bracketed(raw: &str) -> String {
+pub fn extract_active_bracketed(raw: &str) -> &str {
     if let Some(start) = raw.find('[')
         && let Some(end) = raw[start + 1..].find(']')
     {
-        return raw[start + 1..start + 1 + end].to_string();
+        return &raw[start + 1..start + 1 + end];
     }
-    raw.to_string()
+    raw
 }
 
-fn fmt_opt<T>(val: Option<T>, fmt: impl FnOnce(T) -> String) -> String {
-    val.map_or_else(|| "N/A".to_string(), fmt)
+struct OptFmt<T, F>(Option<T>, &'static str, F);
+
+impl<T: Copy, F: Fn(T, &mut fmt::Formatter<'_>) -> fmt::Result> fmt::Display for OptFmt<T, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(v) => (self.2)(v, f),
+            None => f.write_str(self.1),
+        }
+    }
+}
+
+fn opt_fmt<T: Copy, F: Fn(T, &mut fmt::Formatter<'_>) -> fmt::Result>(
+    val: Option<T>,
+    fallback: &'static str,
+    f: F,
+) -> OptFmt<T, F> {
+    OptFmt(val, fallback, f)
 }
 
 pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
     let profile_str = snap
         .active_profile
         .as_deref()
         .unwrap_or("none (not applied yet)");
-    let source_str = snap.profile_source.as_deref().unwrap_or("-");
+    let source_str = snap.profile_source.unwrap_or("-");
     let ac_str = match snap.ac_online {
         Some(true) => "AC (online)",
         Some(false) => "Battery",
         None => "Unknown",
     };
 
-    out.push_str(&format!(
-        "pwrctl status | {} | Profile: {profile_str} ({source_str}) | Power: {ac_str}\n",
+    let _ = writeln!(
+        out,
+        "pwrctl status | {} | Profile: {profile_str} ({source_str}) | Power: {ac_str}",
         snap.machine_name
-    ));
+    );
     if let Some(wl) = &snap.active_workload {
-        out.push_str(&format!("Workload  : {wl}\n"));
+        let _ = writeln!(out, "Workload  : {wl}");
     }
     out.push_str("------------------------------------------------------------------------\n");
 
-    let bat_pct = fmt_opt(snap.battery_capacity_pct, |c| format!("{c}%"));
+    let bat_pct = opt_fmt(snap.battery_capacity_pct, "N/A", |c, f| write!(f, "{c}%"));
     let bat_stat = snap.battery_status.as_deref().unwrap_or("N/A");
-    let bat_w = fmt_opt(snap.battery_power_w, |w| format!("{w:.2} W"));
-    let bat_rem = snap
-        .battery_remaining_hours
-        .map_or_else(|| "-".to_string(), |h| format!("{h:.1} h"));
-    out.push_str(&format!(
-        "Battery   : {bat_pct} ({bat_stat}) | Draw: {bat_w} | Est: {bat_rem}\n"
-    ));
+    let bat_w = opt_fmt(snap.battery_power_w, "N/A", |w, f| write!(f, "{w:.2} W"));
+    let bat_rem = opt_fmt(snap.battery_remaining_hours, "-", |h, f| {
+        write!(f, "{h:.1} h")
+    });
+    let _ = writeln!(
+        out,
+        "Battery   : {bat_pct} ({bat_stat}) | Draw: {bat_w} | Est: {bat_rem}"
+    );
 
-    let apu_w = fmt_opt(snap.apu_power_w, |w| format!("{w:.2} W"));
-    let cpu_t = fmt_opt(snap.cpu_temp_c, |t| format!("{t:.1} C"));
-    let igpu_t = fmt_opt(snap.igpu_temp_c, |t| format!("{t:.1} C"));
-    let igpu_mhz = fmt_opt(snap.igpu_freq_mhz, |m| format!("{m:.0} MHz"));
-    out.push_str(&format!(
-        "APU / iGPU: Pkg {apu_w} | CPU {cpu_t} | iGPU {igpu_t} @ {igpu_mhz}\n"
-    ));
+    let apu_w = opt_fmt(snap.apu_power_w, "N/A", |w, f| write!(f, "{w:.2} W"));
+    let cpu_t = opt_fmt(snap.cpu_temp_c, "N/A", |t, f| write!(f, "{t:.1} C"));
+    let igpu_t = opt_fmt(snap.igpu_temp_c, "N/A", |t, f| write!(f, "{t:.1} C"));
+    let igpu_mhz = opt_fmt(snap.igpu_freq_mhz, "N/A", |m, f| write!(f, "{m:.0} MHz"));
+    let _ = writeln!(
+        out,
+        "APU / iGPU: Pkg {apu_w} | CPU {cpu_t} | iGPU {igpu_t} @ {igpu_mhz}"
+    );
 
-    let fan1 = fmt_opt(snap.fan1_rpm, |r| format!("{r} RPM"));
-    let fan2 = fmt_opt(snap.fan2_rpm, |r| format!("{r} RPM"));
+    let fan1 = opt_fmt(snap.fan1_rpm, "N/A", |r, f| write!(f, "{r} RPM"));
+    let fan2 = opt_fmt(snap.fan2_rpm, "N/A", |r, f| write!(f, "{r} RPM"));
     let plat = snap.platform_profile.as_deref().unwrap_or("N/A");
-    out.push_str(&format!(
-        "Thermal   : Platform={plat} | Fan1={fan1} | Fan2={fan2}\n"
-    ));
+    let _ = writeln!(
+        out,
+        "Thermal   : Platform={plat} | Fan1={fan1} | Fan2={fan2}"
+    );
 
     let epp = snap.cpu_epp.as_deref().unwrap_or("N/A");
     let gov = snap.cpu_governor.as_deref().unwrap_or("N/A");
@@ -312,39 +332,44 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
         Some(false) => "off",
         None => "N/A",
     };
-    let avg_mhz = fmt_opt(snap.cpu_avg_cur_mhz, |m| format!("{m:.0}"));
-    let min_mhz = fmt_opt(snap.cpu_min_khz, |k| format!("{}", k / 1000));
-    let max_mhz = fmt_opt(snap.cpu_max_khz, |k| format!("{}", k / 1000));
-    out.push_str(&format!(
-        "CPU       : {gov} / EPP={epp} | boost={boost} | {avg_mhz} MHz (bounds {min_mhz}..{max_mhz})\n"
-    ));
+    let avg_mhz = opt_fmt(snap.cpu_avg_cur_mhz, "N/A", |m, f| write!(f, "{m:.0}"));
+    let min_mhz = opt_fmt(snap.cpu_min_khz, "N/A", |k, f| write!(f, "{}", k / 1000));
+    let max_mhz = opt_fmt(snap.cpu_max_khz, "N/A", |k, f| write!(f, "{}", k / 1000));
+    let _ = writeln!(
+        out,
+        "CPU       : {gov} / EPP={epp} | boost={boost} | {avg_mhz} MHz (bounds {min_mhz}..{max_mhz})"
+    );
 
     if snap.has_dgpu {
         let dgpu_label = snap.dgpu_name.as_deref().unwrap_or("dGPU");
         let dgpu_d = snap.dgpu_power_state.as_deref().unwrap_or("N/A");
         let dgpu_rt = snap.dgpu_runtime_status.as_deref().unwrap_or("N/A");
-        let dgpu_smi = match (
+        let aud_ctrl = snap.dgpu_audio_control.as_deref().unwrap_or("N/A");
+        let _ = write!(out, "dGPU      : {dgpu_label} | {dgpu_d} ({dgpu_rt}) | ");
+        match (
             dgpu_rt,
             snap.dgpu_smi_power_w,
             snap.dgpu_smi_pstate.as_deref(),
         ) {
-            ("suspended", _, _) => "0.00 W (sleeping)".to_string(),
-            (_, Some(w), Some(ps)) => format!("{w:.2} W ({ps})"),
-            (_, Some(w), None) => format!("{w:.2} W"),
-            ("active", None, _) => "idling -> D3cold".to_string(),
-            _ => "N/A".to_string(),
-        };
-        let aud_ctrl = snap.dgpu_audio_control.as_deref().unwrap_or("N/A");
-        out.push_str(&format!(
-            "dGPU      : {dgpu_label} | {dgpu_d} ({dgpu_rt}) | {dgpu_smi} | Audio PM={aud_ctrl}\n"
-        ));
+            ("suspended", _, _) => out.push_str("0.00 W (sleeping)"),
+            (_, Some(w), Some(ps)) => {
+                let _ = write!(out, "{w:.2} W ({ps})");
+            }
+            (_, Some(w), None) => {
+                let _ = write!(out, "{w:.2} W");
+            }
+            ("active", None, _) => out.push_str("idling -> D3cold"),
+            _ => out.push_str("N/A"),
+        }
+        let _ = writeln!(out, " | Audio PM={aud_ctrl}");
     }
 
     let aspm = snap.pcie_aspm.as_deref().unwrap_or("N/A");
     let hda_ps = snap.audio_power_save.as_deref().unwrap_or("N/A");
-    out.push_str(&format!(
-        "System    : PCIe ASPM={aspm} | snd_hda_intel power_save={hda_ps}\n"
-    ));
+    let _ = writeln!(
+        out,
+        "System    : PCIe ASPM={aspm} | snd_hda_intel power_save={hda_ps}"
+    );
     out
 }
 
@@ -388,7 +413,7 @@ pub fn format_snapshot_json(snap: &TelemetrySnapshot) -> String {
         dgpu_name: snap.dgpu_name.as_deref(),
         igpu_name: snap.igpu_name.as_deref(),
         active_profile: snap.active_profile.as_deref(),
-        profile_source: snap.profile_source.as_deref(),
+        profile_source: snap.profile_source,
         active_workload: snap.active_workload.as_deref(),
         ac_online: snap.ac_online,
         battery_status: snap.battery_status.as_deref(),

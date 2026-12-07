@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,11 +9,11 @@ use std::{fs, process, thread};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Config, CpuConfig, DGpuConfig, IntelRaplConfig, Profile, RyzenAdjConfig, RyzenAdjMode,
-    SystemConfig, TriggerPower, TriggerRule, default_protected_processes,
+    Config, CpuConfig, DEFAULT_PROTECTED_PROCESSES, DGpuConfig, IntelRaplConfig, Profile,
+    RyzenAdjConfig, RyzenAdjMode, SystemConfig, TriggerPower, TriggerRule,
 };
 use crate::error::PwrctlError;
-use crate::hardware::{BoostKnob, DGpuDevice, HardwareInfo, UNSTABLE_WIFI_DRIVERS};
+use crate::hardware::{BoostKnob, HardwareInfo, UNSTABLE_WIFI_DRIVERS};
 use crate::sysfs::{ApplyMode, KnobOutcome, KnobReport};
 use crate::workload::DetectedWorkload;
 use crate::{sysfs, wm};
@@ -251,31 +253,27 @@ fn trigger_matches(rule: &TriggerRule, ctx: &TriggerContext) -> bool {
             .is_none_or(|t| ctx.cpu_temp_c.is_some_and(|c| c >= t))
 }
 
-fn proc_holds_dgpu(proc_dir: &Path, dgpu: &DGpuDevice, include_card: bool) -> bool {
-    let card_target = include_card
-        .then_some(dgpu.gpu.drm_card.as_deref())
-        .flatten()
-        .map(|c| format!("/dev/dri/{c}"));
-    let render_target = dgpu
-        .gpu
-        .drm_render
-        .as_deref()
-        .map(|r| format!("/dev/dri/{r}"));
-    let Ok(fds) = fs::read_dir(proc_dir.join("fd")) else {
+fn proc_holds_dgpu(
+    fd_dir: &Path,
+    is_nvidia: bool,
+    card_target: Option<&str>,
+    render_target: Option<&str>,
+    include_card: bool,
+) -> bool {
+    let Ok(fds) = fs::read_dir(fd_dir) else {
         return false;
     };
     for fd in fds.flatten() {
-        if let Ok(target) = fs::read_link(fd.path()) {
-            let target_str = target.to_string_lossy();
-            if dgpu.is_nvidia && target_str.starts_with("/dev/nvidia") {
+        if let Ok(target) = fs::read_link(fd.path())
+            && let Some(target_str) = target.to_str()
+        {
+            if is_nvidia && target_str.starts_with("/dev/nvidia") {
                 return true;
             }
-            if card_target.as_deref().is_some_and(|c| target_str == c) {
+            if card_target.is_some_and(|c| target_str == c) {
                 return true;
             }
-            if (!dgpu.is_nvidia || include_card)
-                && render_target.as_deref().is_some_and(|r| target_str == r)
-            {
+            if (!is_nvidia || include_card) && render_target.is_some_and(|r| target_str == r) {
                 return true;
             }
         }
@@ -290,12 +288,28 @@ pub fn has_active_dgpu_clients(hw: &HardwareInfo) -> bool {
     let Ok(proc_entries) = fs::read_dir("/proc") else {
         return false;
     };
+    let render_target = dgpu
+        .gpu
+        .drm_render
+        .as_deref()
+        .map(|r| format!("/dev/dri/{r}"));
     for entry in proc_entries.flatten() {
         let name = entry.file_name();
-        let pid_str = name.to_string_lossy();
-        if pid_str.bytes().all(|b| b.is_ascii_digit())
-            && proc_holds_dgpu(&entry.path(), dgpu, false)
-        {
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let mut fd_dir = entry.path();
+        fd_dir.push("fd");
+        if proc_holds_dgpu(
+            &fd_dir,
+            dgpu.is_nvidia,
+            None,
+            render_target.as_deref(),
+            false,
+        ) {
             return true;
         }
     }
@@ -310,18 +324,40 @@ pub fn find_dgpu_holders(hw: &HardwareInfo) -> Vec<ProcessHolder> {
     let Ok(proc_entries) = fs::read_dir("/proc") else {
         return holders;
     };
+    let card_target = dgpu
+        .gpu
+        .drm_card
+        .as_deref()
+        .map(|c| format!("/dev/dri/{c}"));
+    let render_target = dgpu
+        .gpu
+        .drm_render
+        .as_deref()
+        .map(|r| format!("/dev/dri/{r}"));
     for entry in proc_entries.flatten() {
-        let pid_str = entry.file_name().to_string_lossy().to_string();
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if proc_holds_dgpu(&entry.path(), dgpu, true) {
-            let comm = sysfs::read_trimmed(&entry.path().join("comm"))
-                .unwrap_or_else(|| "unknown".to_string());
-            let uid = read_proc_real_uid(&entry.path().join("status"));
+        let mut proc_path = entry.path();
+        proc_path.push("fd");
+        if proc_holds_dgpu(
+            &proc_path,
+            dgpu.is_nvidia,
+            card_target.as_deref(),
+            render_target.as_deref(),
+            true,
+        ) {
+            proc_path.set_file_name("comm");
+            let comm = sysfs::read_trimmed(&proc_path).unwrap_or_else(|| "unknown".to_string());
+            proc_path.set_file_name("status");
+            let uid = read_proc_real_uid(&proc_path);
             holders.push(ProcessHolder { pid, uid, comm });
         }
     }
@@ -372,10 +408,10 @@ pub fn apply_profile(
 
     if let Some(platform) = &profile.platform_profile {
         match sysfs::find_platform_profile_path() {
-            Some(path) => reports.push(sysfs::write_sysfs(&path, platform, mode)),
+            Some(path) => reports.push(sysfs::write_sysfs(&path, platform.clone(), mode)),
             None => reports.push(KnobReport::skipped(
                 "platform_profile",
-                platform,
+                platform.clone(),
                 "no platform_profile sysfs node found",
             )),
         }
@@ -446,7 +482,7 @@ pub fn apply_profile(
             } else {
                 reports.push(KnobReport::skipped(
                     "wm-hook:detach-dgpu-outputs",
-                    comp,
+                    comp.to_string(),
                     "dGPU has no DRM card node",
                 ));
             }
@@ -532,19 +568,26 @@ fn apply_cpu(cpu: &CpuConfig, hw: &HardwareInfo, mode: ApplyMode, reports: &mut 
     }
 
     if let Some(boost) = cpu.boost
-        && let Some(knob) = &hw.boost_knob
+        && let Some(knob) = hw.boost_knob
     {
-        match knob {
-            BoostKnob::AmdBoost(path) => {
-                let val = if boost { "1" } else { "0" };
-                reports.push(sysfs::write_sysfs(path, val, mode));
+        let val = match knob {
+            BoostKnob::AmdBoost => {
+                if boost {
+                    "1"
+                } else {
+                    "0"
+                }
             }
-            BoostKnob::IntelNoTurbo(path) => {
-                // intel_pstate/no_turbo is inverted: 1 disables turbo, 0 enables it.
-                let val = if boost { "0" } else { "1" };
-                reports.push(sysfs::write_sysfs(path, val, mode));
+            // intel_pstate/no_turbo is inverted: 1 disables turbo, 0 enables it.
+            BoostKnob::IntelNoTurbo => {
+                if boost {
+                    "0"
+                } else {
+                    "1"
+                }
             }
-        }
+        };
+        reports.push(sysfs::write_sysfs(knob.path(), val, mode));
     }
 
     apply_cpu_freq_bounds(&cpu_dirs, cpu.min_freq_khz, cpu.max_freq_khz, mode, reports);
@@ -556,14 +599,14 @@ fn apply_intel_rapl(
     mode: ApplyMode,
     reports: &mut Vec<KnobReport>,
 ) {
-    let Some(dir) = &hw.intel_rapl_dir else {
+    let Some(dir) = hw.intel_rapl_dir else {
         return;
     };
     if let Some(pl1_mw) = rapl.pl1_mw {
         let uw = u64::from(pl1_mw) * 1000;
         reports.push(sysfs::write_sysfs(
             &dir.join("constraint_0_power_limit_uw"),
-            &uw.to_string(),
+            uw.to_string(),
             mode,
         ));
     }
@@ -571,7 +614,7 @@ fn apply_intel_rapl(
         let uw = u64::from(pl2_mw) * 1000;
         reports.push(sysfs::write_sysfs(
             &dir.join("constraint_1_power_limit_uw"),
-            &uw.to_string(),
+            uw.to_string(),
             mode,
         ));
     }
@@ -605,7 +648,7 @@ fn apply_cpu_freq_bounds(
                     ]
                 };
                 for (file, val, warns) in order {
-                    if sysfs::write_sysfs(&dir.join(file), val, mode).outcome
+                    if sysfs::write_sysfs(&dir.join(file), val.clone(), mode).outcome
                         == KnobOutcome::Warning
                     {
                         *warns += 1;
@@ -614,13 +657,13 @@ fn apply_cpu_freq_bounds(
             }
             reports.push(aggregate_cpu_report(
                 "cpu*/scaling_min_freq",
-                &min_str,
+                min_str,
                 min_warns,
                 mode,
             ));
             reports.push(aggregate_cpu_report(
                 "cpu*/scaling_max_freq",
-                &max_str,
+                max_str,
                 max_warns,
                 mode,
             ));
@@ -648,16 +691,18 @@ fn apply_cpu_freq_bounds(
 fn write_cpu_knob(cpu_dirs: &[PathBuf], file: &str, value: &str, mode: ApplyMode) -> KnobReport {
     let mut warn_count = 0usize;
     for dir in cpu_dirs {
-        if sysfs::write_sysfs(&dir.join(file), value, mode).outcome == KnobOutcome::Warning {
+        if sysfs::write_sysfs(&dir.join(file), value.to_string(), mode).outcome
+            == KnobOutcome::Warning
+        {
             warn_count += 1;
         }
     }
-    aggregate_cpu_report(&format!("cpu*/{file}"), value, warn_count, mode)
+    aggregate_cpu_report(format!("cpu*/{file}"), value.to_string(), warn_count, mode)
 }
 
 fn aggregate_cpu_report(
-    target: &str,
-    value: &str,
+    target: impl Into<Cow<'static, str>>,
+    value: impl Into<Cow<'static, str>>,
     warn_count: usize,
     mode: ApplyMode,
 ) -> KnobReport {
@@ -735,14 +780,14 @@ fn apply_igpu(
         if let Some(level) = &igpu.dpm_level {
             reports.push(sysfs::write_sysfs(
                 &card_dev.join("power_dpm_force_performance_level"),
-                level,
+                level.clone(),
                 mode,
             ));
         }
         if let Some(state) = &igpu.dpm_state {
             reports.push(sysfs::write_sysfs(
                 &card_dev.join("power_dpm_state"),
-                state,
+                state.clone(),
                 mode,
             ));
         }
@@ -750,7 +795,7 @@ fn apply_igpu(
 
     if let Some(abm) = igpu.panel_power_savings {
         match sysfs::find_edp_abm_path() {
-            Some(path) => reports.push(sysfs::write_sysfs(&path, &abm.to_string(), mode)),
+            Some(path) => reports.push(sysfs::write_sysfs(&path, abm.to_string(), mode)),
             None => reports.push(KnobReport::skipped(
                 "panel_power_savings",
                 abm.to_string(),
@@ -770,7 +815,7 @@ fn apply_system(
     if let Some(aspm) = &sys.pcie_aspm {
         reports.push(sysfs::write_sysfs(
             Path::new("/sys/module/pcie_aspm/parameters/policy"),
-            aspm,
+            aspm.clone(),
             mode,
         ));
     }
@@ -788,20 +833,21 @@ fn apply_system(
             Some(list) => list.iter().map(String::as_str).collect(),
             None => HashSet::new(),
         };
-        let dgpu_addrs: Vec<&str> = hw.dgpu.as_ref().map_or_else(Vec::new, |d| d.pci_pm_addrs());
 
         let mut updated = 0usize;
         let mut skipped = 0usize;
-        for dev in sysfs::list_pci_devices() {
-            let addr = dev
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if dgpu_managed && dgpu_addrs.contains(&addr.as_str()) {
+        for mut dev in sysfs::list_pci_devices() {
+            let addr = dev.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if dgpu_managed
+                && hw
+                    .dgpu
+                    .as_ref()
+                    .is_some_and(|d| d.pci_pm_addrs().any(|a| a == addr))
+            {
                 skipped += 1;
                 continue;
             }
-            if excl_devices.contains(addr.as_str()) {
+            if excl_devices.contains(addr) {
                 skipped += 1;
                 continue;
             }
@@ -810,12 +856,14 @@ fn apply_system(
             {
                 // Explicitly restore unstable Wi-Fi drivers to 'on' if another tool left them 'auto'.
                 if UNSTABLE_WIFI_DRIVERS.contains(&drv.as_str()) {
-                    let _ = sysfs::write_sysfs(&dev.join("power/control"), "on", mode);
+                    dev.push("power/control");
+                    let _ = sysfs::write_sysfs(&dev, "on", mode);
                 }
                 skipped += 1;
                 continue;
             }
-            let r = sysfs::write_sysfs(&dev.join("power/control"), pci_pm.as_str(), mode);
+            dev.push("power/control");
+            let r = sysfs::write_sysfs(&dev, pci_pm.as_str(), mode);
             if matches!(r.outcome, KnobOutcome::Applied | KnobOutcome::DryRun) {
                 updated += 1;
             }
@@ -824,14 +872,16 @@ fn apply_system(
             mode,
             "pci/*/power/control",
             pci_pm.as_str(),
-            Some(format!("{updated} devices updated, {skipped} excluded")),
+            Some(Cow::Owned(format!(
+                "{updated} devices updated, {skipped} excluded"
+            ))),
         ));
     }
 
     if let Some(sec) = sys.audio_power_save_sec {
         reports.push(sysfs::write_sysfs(
             Path::new("/sys/module/snd_hda_intel/parameters/power_save"),
-            &sec.to_string(),
+            sec.to_string(),
             mode,
         ));
         let ctrl = if sec > 0 { "Y" } else { "N" };
@@ -876,8 +926,8 @@ fn apply_wifi_power_save(enabled: bool, mode: ApplyMode, reports: &mut Vec<KnobR
             }
         };
         reports.push(KnobReport {
-            target: format!("wifi:{iface}"),
-            value: val.to_string(),
+            target: Cow::Owned(format!("wifi:{iface}")),
+            value: Cow::Borrowed(val),
             outcome,
             detail: None,
         });
@@ -892,16 +942,20 @@ fn apply_usb_autosuspend(enabled: bool, mode: ApplyMode, reports: &mut Vec<KnobR
     let mut updated = 0usize;
     let mut hid_skipped = 0usize;
     for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.contains(':') || !path.join("power/control").exists() {
+        let os_name = entry.file_name();
+        if os_name.to_str().is_none_or(|n| n.contains(':')) {
             continue;
         }
+        let mut path = entry.path();
         if is_usb_hid_device(&path) {
             hid_skipped += 1;
             continue;
         }
-        let r = sysfs::write_sysfs(&path.join("power/control"), val, mode);
+        path.push("power/control");
+        if !path.exists() {
+            continue;
+        }
+        let r = sysfs::write_sysfs(&path, val, mode);
         if matches!(r.outcome, KnobOutcome::Applied | KnobOutcome::DryRun) {
             updated += 1;
         }
@@ -910,9 +964,9 @@ fn apply_usb_autosuspend(enabled: bool, mode: ApplyMode, reports: &mut Vec<KnobR
         mode,
         "usb/*/power/control",
         val,
-        Some(format!(
+        Some(Cow::Owned(format!(
             "{updated} devices updated, {hid_skipped} HID excluded"
-        )),
+        ))),
     ));
 }
 
@@ -949,17 +1003,17 @@ fn apply_brightness(
     let target_val = ((u64::from(percent) * max_bl) / 100).max(1);
     reports.push(sysfs::write_sysfs(
         &bl_dir.join("brightness"),
-        &target_val.to_string(),
+        target_val.to_string(),
         mode,
     ));
 }
 
-fn partition_dgpu_holders(
+fn partition_dgpu_holders<S: AsRef<str>>(
     holders: Vec<ProcessHolder>,
-    protected_list: &[String],
+    protected_list: &[S],
     self_pid: u32,
 ) -> (Vec<ProcessHolder>, Vec<ProcessHolder>) {
-    let protected_set: HashSet<&str> = protected_list.iter().map(String::as_str).collect();
+    let protected_set: HashSet<&str> = protected_list.iter().map(AsRef::as_ref).collect();
     let mut targets = Vec::new();
     let mut protected = Vec::new();
     for holder in holders {
@@ -979,11 +1033,14 @@ fn partition_dgpu_holders(
 }
 
 pub fn format_holders(holders: &[ProcessHolder]) -> String {
-    holders
-        .iter()
-        .map(|h| format!("{}({})", h.comm, h.pid))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::new();
+    for (idx, h) in holders.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}({})", h.comm, h.pid);
+    }
+    out
 }
 
 fn send_signal(pid: u32, sig: &str) {
@@ -1001,13 +1058,13 @@ fn apply_dgpu_force(
     let Some(dgpu_hw) = &hw.dgpu else {
         return;
     };
-    let protected_names = dgpu_cfg
-        .and_then(|d| d.protected_processes.clone())
-        .unwrap_or_else(default_protected_processes);
     let pci_remove_on_fail = dgpu_cfg.and_then(|d| d.pci_remove_on_fail).unwrap_or(false);
 
     let holders = find_dgpu_holders(hw);
-    let (targets, protected) = partition_dgpu_holders(holders, &protected_names, process::id());
+    let (targets, protected) = match dgpu_cfg.and_then(|d| d.protected_processes.as_deref()) {
+        Some(custom) => partition_dgpu_holders(holders, custom, process::id()),
+        None => partition_dgpu_holders(holders, DEFAULT_PROTECTED_PROCESSES, process::id()),
+    };
 
     if !protected.is_empty() {
         reports.push(KnobReport::skipped(
@@ -1018,15 +1075,17 @@ fn apply_dgpu_force(
     }
 
     if mode == ApplyMode::DryRun {
-        let target_desc = if targets.is_empty() {
-            "none".to_string()
+        let target_desc: Cow<'static, str> = if targets.is_empty() {
+            Cow::Borrowed("none")
         } else {
-            format_holders(&targets)
+            Cow::Owned(format_holders(&targets))
         };
         reports.push(KnobReport::dry_run(
             "dgpu:force_kill",
             target_desc,
-            Some(format!("pci_remove_on_fail={pci_remove_on_fail}")),
+            Some(Cow::Owned(format!(
+                "pci_remove_on_fail={pci_remove_on_fail}"
+            ))),
         ));
         return;
     }
@@ -1047,21 +1106,27 @@ fn apply_dgpu_force(
         }
 
         let mut sigkilled = Vec::new();
-        for target in targets
-            .iter()
-            .filter(|t| Path::new("/proc").join(t.pid.to_string()).exists())
-        {
-            send_signal(target.pid, "-KILL");
-            sigkilled.push(target.clone());
+        for target in &targets {
+            if Path::new("/proc").join(target.pid.to_string()).exists() {
+                send_signal(target.pid, "-KILL");
+                sigkilled.push(target);
+            }
         }
         if !sigkilled.is_empty() {
             thread::sleep(Duration::from_millis(300));
         }
 
-        let detail = if sigkilled.is_empty() {
-            "terminated with SIGTERM".to_string()
+        let detail: Cow<'static, str> = if sigkilled.is_empty() {
+            Cow::Borrowed("terminated with SIGTERM")
         } else {
-            format!("escalated to SIGKILL for: {}", format_holders(&sigkilled))
+            let mut msg = String::from("escalated to SIGKILL for: ");
+            for (idx, h) in sigkilled.iter().enumerate() {
+                if idx > 0 {
+                    msg.push_str(", ");
+                }
+                let _ = write!(msg, "{}({})", h.comm, h.pid);
+            }
+            Cow::Owned(msg)
         };
         reports.push(KnobReport::applied(
             "dgpu:force_kill",
@@ -1118,7 +1183,7 @@ fn apply_dgpu_force(
             KnobReport::applied(
                 "dgpu:pci_remove",
                 format!("removed {}", dgpu_hw.gpu.pci_addr),
-                Some(detail.to_string()),
+                Some(Cow::Borrowed(detail)),
             )
         } else {
             KnobReport::warning(
@@ -1371,7 +1436,7 @@ mod tests {
             },
         ];
         let (targets, protected) =
-            partition_dgpu_holders(holders, &default_protected_processes(), 99999);
+            partition_dgpu_holders(holders, DEFAULT_PROTECTED_PROCESSES, 99999);
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].comm, "gsr-ui");
         assert_eq!(targets[1].comm, "discord-phoenix");

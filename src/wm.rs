@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
@@ -20,7 +22,10 @@ pub fn discover_wayland_session() -> Option<UserSession> {
     let entries = fs::read_dir("/run/user").ok()?;
     let mut candidates = Vec::new();
     for entry in entries.flatten() {
-        let uid_str = entry.file_name().to_string_lossy().to_string();
+        let os_name = entry.file_name();
+        let Some(uid_str) = os_name.to_str() else {
+            continue;
+        };
         if !uid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
@@ -40,9 +45,12 @@ pub fn discover_wayland_session() -> Option<UserSession> {
         };
         let mut wayland_sock = None;
         for rt_entry in rt_entries.flatten() {
-            let name = rt_entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("wayland-") && !name.ends_with(".lock") {
-                wayland_sock = Some(name);
+            let os_name = rt_entry.file_name();
+            if let Some(name) = os_name.to_str()
+                && name.starts_with("wayland-")
+                && !name.ends_with(".lock")
+            {
+                wayland_sock = Some(name.to_string());
                 break;
             }
         }
@@ -101,28 +109,24 @@ pub fn run_wm_hook(args: &[&str], mode: ApplyMode) -> KnobReport {
     let output = if current_user == session.username {
         Command::new(WM_HOOK_PATH).args(args).output()
     } else {
-        let mut env_args = vec![
-            "-u".to_string(),
-            session.username.clone(),
-            "--".to_string(),
-            "env".to_string(),
-            format!("WAYLAND_DISPLAY={}", session.wayland_display),
-            format!("XDG_RUNTIME_DIR={}", session.xdg_runtime_dir),
-        ];
+        let mut cmd = Command::new("/usr/bin/runuser");
+        cmd.args(["-u", &session.username, "--", "env"])
+            .arg(format!("WAYLAND_DISPLAY={}", session.wayland_display))
+            .arg(format!("XDG_RUNTIME_DIR={}", session.xdg_runtime_dir));
         if let Some(bus) = &session.dbus_addr {
-            env_args.push(format!("DBUS_SESSION_BUS_ADDRESS={bus}"));
+            cmd.arg(format!("DBUS_SESSION_BUS_ADDRESS={bus}"));
         }
-        env_args.push(WM_HOOK_PATH.to_string());
-        for a in args {
-            env_args.push((*a).to_string());
-        }
-        Command::new("/usr/bin/runuser").args(&env_args).output()
+        cmd.arg(WM_HOOK_PATH).args(args).output()
     };
 
     match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            KnobReport::applied(target, val, (!stdout.is_empty()).then_some(stdout))
+            KnobReport::applied(
+                target,
+                val,
+                (!stdout.is_empty()).then_some(Cow::Owned(stdout)),
+            )
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -155,27 +159,34 @@ Environment="__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mes
 "#;
 
 fn niri_config_snippet(hw: &HardwareInfo) -> String {
-    let igpu_render = hw.igpu.as_ref().map_or_else(
-        || "/dev/dri/by-path/pci-<IGPU_PCI_BDF>-render".to_string(),
-        |g| format!("/dev/dri/by-path/pci-{}-render", g.pci_addr),
-    );
-    let mut lines = vec![
-        "// Add to ~/.config/niri/config.kdl to keep dGPU out of niri:".to_string(),
-        "debug {".to_string(),
-        format!("    render-drm-device \"{igpu_render}\""),
-    ];
+    let mut out =
+        String::from("// Add to ~/.config/niri/config.kdl to keep dGPU out of niri:\ndebug {\n");
+    match &hw.igpu {
+        Some(g) => {
+            let _ = writeln!(
+                out,
+                "    render-drm-device \"/dev/dri/by-path/pci-{}-render\"",
+                g.pci_addr
+            );
+        }
+        None => {
+            out.push_str("    render-drm-device \"/dev/dri/by-path/pci-<IGPU_PCI_BDF>-render\"\n")
+        }
+    }
     if let Some(dgpu) = &hw.dgpu {
-        lines.push(format!(
+        let _ = writeln!(
+            out,
             "    ignore-drm-device \"/dev/dri/by-path/pci-{}-card\"",
             dgpu.gpu.pci_addr
-        ));
-        lines.push(format!(
+        );
+        let _ = writeln!(
+            out,
             "    ignore-drm-device \"/dev/dri/by-path/pci-{}-render\"",
             dgpu.gpu.pci_addr
-        ));
+        );
     }
-    lines.push("}".to_string());
-    lines.join("\n")
+    out.push('}');
+    out
 }
 
 pub fn run_wm_setup(apply: bool, hw: &HardwareInfo) -> Result<(), PwrctlError> {

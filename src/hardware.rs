@@ -24,10 +24,19 @@ impl CpuVendor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoostKnob {
-    AmdBoost(PathBuf),
-    IntelNoTurbo(PathBuf),
+    AmdBoost,
+    IntelNoTurbo,
+}
+
+impl BoostKnob {
+    pub fn path(self) -> &'static Path {
+        match self {
+            BoostKnob::AmdBoost => Path::new("/sys/devices/system/cpu/cpufreq/boost"),
+            BoostKnob::IntelNoTurbo => Path::new("/sys/devices/system/cpu/intel_pstate/no_turbo"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,15 +65,14 @@ pub struct DGpuDevice {
 }
 
 impl DGpuDevice {
-    pub fn pci_pm_addrs(&self) -> Vec<&str> {
-        let mut addrs = vec![self.gpu.pci_addr.as_str()];
-        if let Some(audio) = &self.audio_pci_addr {
-            addrs.push(audio.as_str());
-        }
-        if let Some(bridge) = &self.parent_bridge_addr {
-            addrs.push(bridge.as_str());
-        }
-        addrs
+    pub fn pci_pm_addrs(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.gpu.pci_addr.as_str()),
+            self.audio_pci_addr.as_deref(),
+            self.parent_bridge_addr.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -77,7 +85,7 @@ pub struct HardwareInfo {
     pub cpu_max_khz: Option<u64>,
     pub cpu_lowest_nonlinear_khz: Option<u64>,
     pub boost_knob: Option<BoostKnob>,
-    pub intel_rapl_dir: Option<PathBuf>,
+    pub intel_rapl_dir: Option<&'static Path>,
     pub ac_supply_path: Option<PathBuf>,
     pub battery_supply_path: Option<PathBuf>,
     pub igpu: Option<GpuDevice>,
@@ -145,8 +153,9 @@ impl HardwareInfo {
     }
 }
 
-fn normalize_dmi_name(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
+fn normalize_dmi_name(raw: Option<String>) -> Option<String> {
+    let val = raw?;
+    let trimmed = val.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("To be filled by O.E.M.")
         || trimmed.eq_ignore_ascii_case("Default string")
@@ -154,17 +163,15 @@ fn normalize_dmi_name(raw: Option<&str>) -> Option<String> {
     {
         return None;
     }
-    Some(trimmed.to_string())
+    Some(val)
 }
 
 fn detect_machine_name() -> String {
     let dmi = Path::new("/sys/devices/virtual/dmi/id");
-    let prod = sysfs::read_trimmed(&dmi.join("product_name"));
-    if let Some(name) = normalize_dmi_name(prod.as_deref()) {
+    if let Some(name) = normalize_dmi_name(sysfs::read_trimmed(&dmi.join("product_name"))) {
         return name;
     }
-    let board = sysfs::read_trimmed(&dmi.join("board_name"));
-    if let Some(name) = normalize_dmi_name(board.as_deref()) {
+    if let Some(name) = normalize_dmi_name(sysfs::read_trimmed(&dmi.join("board_name"))) {
         return name;
     }
     "Linux Laptop".to_string()
@@ -198,20 +205,18 @@ fn detect_cpu_identity() -> (CpuVendor, String) {
 }
 
 fn detect_boost_knob() -> Option<BoostKnob> {
-    let amd = PathBuf::from("/sys/devices/system/cpu/cpufreq/boost");
-    if amd.exists() {
-        return Some(BoostKnob::AmdBoost(amd));
+    if BoostKnob::AmdBoost.path().exists() {
+        return Some(BoostKnob::AmdBoost);
     }
-    let intel = PathBuf::from("/sys/devices/system/cpu/intel_pstate/no_turbo");
-    if intel.exists() {
-        return Some(BoostKnob::IntelNoTurbo(intel));
+    if BoostKnob::IntelNoTurbo.path().exists() {
+        return Some(BoostKnob::IntelNoTurbo);
     }
     None
 }
 
-fn detect_intel_rapl() -> Option<PathBuf> {
-    let dir = PathBuf::from("/sys/class/powercap/intel-rapl:0");
-    if dir.join("constraint_0_power_limit_uw").exists() {
+fn detect_intel_rapl() -> Option<&'static Path> {
+    let dir = Path::new("/sys/class/powercap/intel-rapl:0");
+    if Path::new("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw").exists() {
         Some(dir)
     } else {
         None
@@ -320,21 +325,22 @@ fn strip_0x(s: &str) -> String {
 }
 
 fn detect_drm_nodes(pci_dev: &Path) -> (Option<String>, Option<String>) {
-    let mut card = None;
-    let mut render = None;
+    let mut card: Option<String> = None;
+    let mut render: Option<String> = None;
     let Ok(entries) = fs::read_dir(pci_dev.join("drm")) else {
         return (None, None);
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-    names.sort();
-    for name in names {
-        if name.starts_with("card") && !name.contains('-') && card.is_none() {
-            card = Some(name);
-        } else if name.starts_with("renderD") && render.is_none() {
-            render = Some(name);
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if name.starts_with("card") && !name.contains('-') {
+            if card.as_deref().is_none_or(|c| name < c) {
+                card = Some(name.to_string());
+            }
+        } else if name.starts_with("renderD") && render.as_deref().is_none_or(|r| name < r) {
+            render = Some(name.to_string());
         }
     }
     (card, render)
@@ -344,10 +350,14 @@ fn card_has_internal_connector(card_name: &str) -> bool {
     let Ok(entries) = fs::read_dir("/sys/class/drm") else {
         return false;
     };
-    let prefix = format!("{card_name}-");
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(conn) = name.strip_prefix(&prefix)
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if let Some(conn) = name
+            .strip_prefix(card_name)
+            .and_then(|rest| rest.strip_prefix('-'))
             && (conn.starts_with("eDP-") || conn.starts_with("LVDS-"))
         {
             return true;
@@ -402,22 +412,27 @@ fn find_sibling_audio_addr(gpu_pci_addr: &str) -> Option<String> {
 fn find_parent_bridge_addr(pci_dev: &Path) -> Option<String> {
     let canonical = fs::canonicalize(pci_dev).ok()?;
     let parent = canonical.parent()?;
-    let name = parent.file_name()?.to_string_lossy().to_string();
-    if is_pci_bdf(&name) { Some(name) } else { None }
+    let name = parent.file_name()?.to_str()?;
+    is_pci_bdf(name).then(|| name.to_string())
 }
 
 fn is_pci_bdf(s: &str) -> bool {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 {
+    let mut parts = s.split(':');
+    let (Some(domain), Some(bus), Some(dev_func), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if domain.len() != 4 || bus.len() != 2 {
         return false;
     }
-    let Some((dev, func)) = parts[2].split_once('.') else {
+    let Some((dev, func)) = dev_func.split_once('.') else {
         return false;
     };
     dev.len() == 2
         && func.len() == 1
-        && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
-        && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+        && domain.bytes().all(|b| b.is_ascii_hexdigit())
+        && bus.bytes().all(|b| b.is_ascii_hexdigit())
         && dev.bytes().all(|b| b.is_ascii_hexdigit())
         && func.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -443,19 +458,20 @@ fn detect_wifi_devices() -> Vec<(String, String)> {
 
 fn detect_internal_output() -> Option<String> {
     let entries = fs::read_dir("/sys/class/drm").ok()?;
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-    names.sort();
-    for name in names {
+    let mut best: Option<(String, String)> = None;
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
         if let Some((_, conn)) = name.split_once('-')
             && (conn.starts_with("eDP-") || conn.starts_with("LVDS-"))
+            && best.as_ref().is_none_or(|(b, _)| name < b.as_str())
         {
-            return Some(conn.to_string());
+            best = Some((name.to_string(), conn.to_string()));
         }
     }
-    None
+    best.map(|(_, conn)| conn)
 }
 
 fn detect_internal_refresh_rates(output_name: Option<&str>) -> Vec<u32> {
@@ -484,12 +500,16 @@ fn detect_internal_refresh_rates(output_name: Option<&str>) -> Vec<u32> {
 }
 
 fn read_internal_edid(output_name: &str) -> Option<Vec<u8>> {
-    let suffix = format!("-{output_name}");
     for dir in sysfs::list_sorted_dir(Path::new("/sys/class/drm")) {
         let is_match = dir
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("card") && name.ends_with(&suffix));
+            .is_some_and(|name| {
+                name.starts_with("card")
+                    && name
+                        .strip_suffix(output_name)
+                        .is_some_and(|prefix| prefix.ends_with('-'))
+            });
         if is_match
             && let Ok(bytes) = fs::read(dir.join("edid"))
             && !bytes.is_empty()
@@ -569,13 +589,14 @@ fn parse_edid_dtd(desc: &[u8]) -> Option<(u64, u64, u32)> {
 }
 
 fn parse_wlr_randr_rates(stdout: &str, output_name: &str) -> Vec<u32> {
-    let prefix = format!("{output_name} ");
     let mut in_output = false;
-    let mut modes: Vec<(String, u32, bool)> = Vec::new();
+    let mut modes: Vec<(&str, u32, bool)> = Vec::new();
 
     for line in stdout.lines() {
         if !line.starts_with(' ') && !line.starts_with('\t') {
-            in_output = line.starts_with(&prefix) || line.trim() == output_name;
+            in_output = line
+                .strip_prefix(output_name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
             continue;
         }
         if !in_output {
@@ -585,7 +606,7 @@ fn parse_wlr_randr_rates(stdout: &str, output_name: &str) -> Vec<u32> {
         let Some((res_part, rest)) = trimmed.split_once(" px,") else {
             continue;
         };
-        let res = res_part.trim().to_string();
+        let res = res_part.trim();
         let is_preferred = rest.contains("(preferred)");
         let mut tokens = rest.split_whitespace();
         if let Some(hz_str) = tokens.next()
@@ -602,7 +623,7 @@ fn parse_wlr_randr_rates(stdout: &str, output_name: &str) -> Vec<u32> {
         .iter()
         .find(|(_, _, pref)| *pref)
         .or_else(|| modes.first())
-        .map(|(res, _, _)| res.clone());
+        .map(|(res, _, _)| *res);
     let Some(target_res) = target_res else {
         return Vec::new();
     };
@@ -665,10 +686,13 @@ mod tests {
 
     #[test]
     fn normalize_dmi_name_filters_placeholders() {
-        assert_eq!(normalize_dmi_name(Some("To be filled by O.E.M.")), None);
-        assert_eq!(normalize_dmi_name(Some("  ")), None);
         assert_eq!(
-            normalize_dmi_name(Some("OMEN by HP Gaming Laptop 17-db0xxx")),
+            normalize_dmi_name(Some("To be filled by O.E.M.".to_string())),
+            None
+        );
+        assert_eq!(normalize_dmi_name(Some("  ".to_string())), None);
+        assert_eq!(
+            normalize_dmi_name(Some("OMEN by HP Gaming Laptop 17-db0xxx".to_string())),
             Some("OMEN by HP Gaming Laptop 17-db0xxx".to_string())
         );
     }

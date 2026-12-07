@@ -38,76 +38,98 @@ fn scan_proc_for_workload(cfg: &WorkloadDetectionConfig) -> Option<DetectedWorkl
     let entries = fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let pid_str = name.to_string_lossy();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let proc_dir = entry.path();
-        let Some(comm) = sysfs::read_trimmed(&proc_dir.join("comm")) else {
+        let mut proc_path = entry.path();
+        proc_path.push("comm");
+        let Some(comm) = sysfs::read_trimmed(&proc_path) else {
             continue;
         };
-        let cmdline = read_cmdline_spaced(&proc_dir.join("cmdline"));
-        if let Some(matched) = match_process_workload(&comm, cmdline.as_deref(), cfg) {
+        if let Some(matched) = match_process_comm(&comm, cfg) {
             return Some(matched);
+        }
+        if cfg.detect_proton_wine {
+            proc_path.set_file_name("cmdline");
+            if let Some(cmdline) = read_cmdline_spaced(&proc_path)
+                && let Some(matched) = match_proton_cmdline(&comm, &cmdline)
+            {
+                return Some(matched);
+            }
         }
     }
     None
 }
 
 fn read_cmdline_spaced(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    let mut bytes = fs::read(path).ok()?;
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
     if bytes.is_empty() {
         return None;
     }
-    let parts: Vec<String> = bytes
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).to_string())
-        .collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" "))
+    for b in &mut bytes {
+        if *b == 0 {
+            *b = b' ';
+        }
     }
+    Some(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
 }
 
-fn match_process_workload(
-    comm: &str,
-    cmdline: Option<&str>,
-    cfg: &WorkloadDetectionConfig,
-) -> Option<DetectedWorkload> {
-    let comm_lower = comm.to_ascii_lowercase();
+fn match_process_comm(comm: &str, cfg: &WorkloadDetectionConfig) -> Option<DetectedWorkload> {
     for target in &cfg.processes {
-        if comm_lower == target.to_ascii_lowercase() {
+        if comm.eq_ignore_ascii_case(target) {
             return Some(DetectedWorkload {
                 reason: format!("process:{comm}"),
             });
         }
     }
-
-    if cfg.detect_proton_wine {
-        if matches!(comm_lower.as_str(), "gamescope" | "gamemoded") {
-            return Some(DetectedWorkload {
-                reason: format!("game-runtime:{comm}"),
-            });
-        }
-        if let Some(cmd) = cmdline {
-            if cmd.contains("SteamLaunch") && cmd.contains("reaper") {
-                return Some(DetectedWorkload {
-                    reason: format!("steam-game:{comm}"),
-                });
-            }
-            if cmd.contains("wine64-preloader")
-                || cmd.contains("wine-preloader")
-                || cmd.contains("proton")
-            {
-                return Some(DetectedWorkload {
-                    reason: format!("wine/proton:{comm}"),
-                });
-            }
-        }
+    if cfg.detect_proton_wine
+        && (comm.eq_ignore_ascii_case("gamescope") || comm.eq_ignore_ascii_case("gamemoded"))
+    {
+        return Some(DetectedWorkload {
+            reason: format!("game-runtime:{comm}"),
+        });
     }
+    None
+}
 
+fn match_proton_cmdline(comm: &str, cmd: &str) -> Option<DetectedWorkload> {
+    if cmd.contains("SteamLaunch") && cmd.contains("reaper") {
+        return Some(DetectedWorkload {
+            reason: format!("steam-game:{comm}"),
+        });
+    }
+    if cmd.contains("wine64-preloader") || cmd.contains("wine-preloader") || cmd.contains("proton")
+    {
+        return Some(DetectedWorkload {
+            reason: format!("wine/proton:{comm}"),
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+fn match_process_workload(
+    comm: &str,
+    cmdline: Option<&str>,
+    cfg: &WorkloadDetectionConfig,
+) -> Option<DetectedWorkload> {
+    if let Some(matched) = match_process_comm(comm, cfg) {
+        return Some(matched);
+    }
+    if cfg.detect_proton_wine
+        && let Some(cmd) = cmdline
+    {
+        return match_proton_cmdline(comm, cmd);
+    }
     None
 }
 

@@ -10,6 +10,7 @@ mod telemetry;
 mod wm;
 mod workload;
 
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -218,15 +219,16 @@ fn run() -> Result<(), PwrctlError> {
                         TriggerPower::Ac => "ac",
                         TriggerPower::Battery => "battery",
                     };
-                    let mut conds = vec![format!("power={power}")];
+                    let mut conds = String::from("power=");
+                    conds.push_str(power);
                     if let Some(b) = rule.battery_below {
-                        conds.push(format!("bat<={b}%"));
+                        let _ = write!(conds, ", bat<={b}%");
                     }
                     if let Some(a) = rule.battery_above {
-                        conds.push(format!("bat>={a}%"));
+                        let _ = write!(conds, ", bat>={a}%");
                     }
                     if let Some(t) = rule.temp_above_c {
-                        conds.push(format!("temp>={t}C"));
+                        let _ = write!(conds, ", temp>={t}C");
                     }
                     let force_str = if rule.force.unwrap_or(false) {
                         " [force]"
@@ -239,10 +241,8 @@ fn run() -> Result<(), PwrctlError> {
                         ""
                     };
                     println!(
-                        "  {:<18} -> {:<15} ({}){force_str}{ovr_str}",
-                        rule.name,
-                        rule.profile,
-                        conds.join(", ")
+                        "  {:<18} -> {:<15} ({conds}){force_str}{ovr_str}",
+                        rule.name, rule.profile,
                     );
                 }
             }
@@ -314,38 +314,42 @@ fn run() -> Result<(), PwrctlError> {
 }
 
 fn format_hw_info_human(hw: &HardwareInfo) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("Machine   : {}\n", hw.machine_name));
-    out.push_str(&format!(
-        "CPU       : {} ({})\n",
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Machine   : {}", hw.machine_name);
+    let _ = writeln!(
+        out,
+        "CPU       : {} ({})",
         hw.cpu_model,
         hw.cpu_vendor.as_str()
-    ));
+    );
     if let (Some(min_k), Some(max_k)) = (hw.cpu_min_khz, hw.cpu_max_khz) {
-        out.push_str(&format!(
-            "CPU Freq  : {:.0}..{:.0} MHz\n",
+        let _ = writeln!(
+            out,
+            "CPU Freq  : {:.0}..{:.0} MHz",
             min_k as f64 / 1000.0,
             max_k as f64 / 1000.0
-        ));
+        );
     }
     if let Some(igpu) = &hw.igpu {
-        out.push_str(&format!(
-            "iGPU      : {} ({}, pci={}, drm={})\n",
+        let _ = writeln!(
+            out,
+            "iGPU      : {} ({}, pci={}, drm={})",
             igpu.display_name,
             igpu.vk_device_id(),
             igpu.pci_addr,
             igpu.drm_card.as_deref().unwrap_or("-")
-        ));
+        );
     }
     if let Some(dgpu) = &hw.dgpu {
-        out.push_str(&format!(
-            "dGPU      : {} ({}, pci={}, audio={}, bridge={})\n",
+        let _ = writeln!(
+            out,
+            "dGPU      : {} ({}, pci={}, audio={}, bridge={})",
             dgpu.gpu.display_name,
             dgpu.gpu.vk_device_id(),
             dgpu.gpu.pci_addr,
             dgpu.audio_pci_addr.as_deref().unwrap_or("-"),
             dgpu.parent_bridge_addr.as_deref().unwrap_or("-")
-        ));
+        );
     } else {
         out.push_str("dGPU      : None (iGPU-only)\n");
     }
@@ -355,22 +359,25 @@ fn format_hw_info_human(hw: &HardwareInfo) -> String {
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("N/A");
-    let rates_suffix = if hw.internal_refresh_rates.is_empty() {
-        String::new()
-    } else {
-        let joined: Vec<String> = hw
-            .internal_refresh_rates
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        format!(", rates={} Hz", joined.join("/"))
-    };
-    out.push_str(&format!(
-        "Display   : {} (backlight={backlight_name}{rates_suffix})\n",
+    let _ = write!(
+        out,
+        "Display   : {} (backlight={backlight_name}",
         hw.internal_output.as_deref().unwrap_or("N/A"),
-    ));
-    out.push_str(&format!(
-        "Supplies  : AC={}, BAT={}\n",
+    );
+    if !hw.internal_refresh_rates.is_empty() {
+        out.push_str(", rates=");
+        for (idx, hz) in hw.internal_refresh_rates.iter().enumerate() {
+            if idx > 0 {
+                out.push('/');
+            }
+            let _ = write!(out, "{hz}");
+        }
+        out.push_str(" Hz");
+    }
+    out.push_str(")\n");
+    let _ = writeln!(
+        out,
+        "Supplies  : AC={}, BAT={}",
         hw.ac_supply_path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -381,20 +388,19 @@ fn format_hw_info_human(hw: &HardwareInfo) -> String {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("N/A")
-    ));
-    let wifi_list: Vec<String> = hw
-        .wifi_devices
-        .iter()
-        .map(|(a, d)| format!("{d}@{a}"))
-        .collect();
-    out.push_str(&format!(
-        "Wi-Fi     : {}\n",
-        if wifi_list.is_empty() {
-            "None".to_string()
-        } else {
-            wifi_list.join(", ")
+    );
+    out.push_str("Wi-Fi     : ");
+    if hw.wifi_devices.is_empty() {
+        out.push_str("None");
+    } else {
+        for (idx, (a, d)) in hw.wifi_devices.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{d}@{a}");
         }
-    ));
+    }
+    out.push('\n');
     out
 }
 
@@ -578,11 +584,10 @@ fn reexec_with_sudo() -> Result<(), PwrctlError> {
             "run with sudo (installed binary not found at /usr/local/bin/pwrctl)".to_string(),
         ));
     }
-    let forward_args: Vec<_> = env::args_os().skip(1).collect();
     let status = Command::new("sudo")
         .arg("-n")
         .arg(INSTALLED_BIN_PATH)
-        .args(&forward_args)
+        .args(env::args_os().skip(1))
         .status()
         .map_err(|err| PwrctlError::CommandFailed {
             program: "sudo".to_string(),
