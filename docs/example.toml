@@ -1,0 +1,198 @@
+# pwrctl configuration example
+# Copy to ~/.config/pwrctl/profiles.toml (or /etc/pwrctl/profiles.toml),
+# or place extra profile files in ~/.config/pwrctl/*.toml and ~/.config/pwrctl/profiles.d/*.toml.
+
+# Fallback profiles used by `pwrctl auto` when no [[triggers]] rule matches.
+[auto]
+ac_profile = "ac-performance"   # Default profile on AC power
+bat_profile = "eco-work"        # Default profile on battery
+
+# Desktop notifications on profile switch (via wm-hook.sh).
+[notifications]
+enabled = true
+
+# Automatic boost to a high-power profile when heavy apps or games run.
+[workload_detection]
+enabled = true
+profile = "ac-performance"      # Profile to apply while workload is active
+cooldown_secs = 60              # Seconds to hold profile after workload exits
+on_battery = true               # Allow workload boost while on battery
+detect_proton_wine = true       # Detect Steam/Proton/Wine/gamescope sessions
+detect_dgpu_busy = true         # Trigger if NVIDIA dGPU utilization exceeds threshold
+dgpu_busy_threshold_pct = 15    # dGPU utilization % threshold
+processes = ["obs", "blender", "davinci-resolve", "kdenlive", "gamescope"]
+
+# Ordered rules evaluated top-to-bottom by `pwrctl auto`. First match wins.
+[[triggers]]
+name = "critical-battery"
+power = "battery"               # "any" | "ac" | "battery"
+battery_below = 15              # Match when battery <= N%
+# battery_above = 80            # Optional: match when battery >= N%
+# temp_above_c = 85             # Optional: match when CPU temp >= N C
+profile = "ultra-eco"
+force = true                    # Equivalent to `--force` (terminate non-protected dGPU clients)
+override_manual = true          # Override a manually selected profile
+
+[[triggers]]
+name = "on-ac"
+power = "ac"
+profile = "ac-performance"
+override_manual = false
+
+[[triggers]]
+name = "on-battery"
+power = "battery"
+profile = "eco-work"
+override_manual = false
+
+# ---------------------------------------------------------------------------
+# Profiles
+# Each [profiles.<name>] table defines a selectable power profile.
+# Only specify the knobs you want that profile to touch.
+# ---------------------------------------------------------------------------
+
+[profiles.ac-performance]
+description = "Full AC power: boost on, high TDP, native refresh rate"
+platform_profile = "performance"        # ACPI platform_profile: low-power | balanced | performance
+
+[profiles.ac-performance.cpu]
+governor = "powersave"                  # cpufreq scaling_governor (powersave recommended for pstate)
+epp = "balance_performance"             # energy_performance_preference: performance | balance_performance | balance_power | power
+boost = true                            # CPU turbo/boost toggle
+min_freq_khz = 1100000                  # scaling_min_freq in kHz
+max_freq_khz = 5100000                  # scaling_max_freq in kHz
+
+# AMD Ryzen TDP limits (requires /usr/bin/ryzenadj). Omit on Intel.
+[profiles.ac-performance.ryzenadj]
+stapm_limit_mw = 54000                  # Sustained power limit (mW)
+slow_limit_mw = 60000                   # Slow PPT limit (mW)
+fast_limit_mw = 65000                   # Fast PPT limit (mW)
+tctl_temp_c = 90                        # Thermal throttle limit (C)
+mode = "max_performance"                # "power_saving" | "max_performance"
+
+# Intel RAPL TDP limits (/sys/class/powercap/intel-rapl:0). Omit on AMD.
+# [profiles.ac-performance.intel_rapl]
+# pl1_mw = 45000                        # Sustained PL1 limit (mW)
+# pl2_mw = 65000                        # Short-term PL2 limit (mW)
+
+# AMD iGPU DPM and panel ABM (amdgpu sysfs).
+[profiles.ac-performance.igpu]
+dpm_level = "auto"                      # power_dpm_force_performance_level: auto | low | high
+dpm_state = "performance"               # power_dpm_state: battery | balanced | performance
+panel_power_savings = 0                 # eDP ABM level 0..4 (0 = off, 4 = max savings)
+
+# Discrete GPU runtime PM and forced D3cold sleep.
+[profiles.ac-performance.dgpu]
+rtd3_runtime_pm = "auto"                # PCI power/control: "auto" (allow D3cold) | "on"
+force_sleep = false                     # Terminate non-protected dGPU clients when applying
+# protected_processes = ["niri", "Hyprland", "sway", "Xwayland"]  # Processes never killed by force_sleep
+# pci_remove_on_fail = false            # Remove dGPU from PCI bus if D3cold fails (rescanned on next non-force profile)
+
+# PCIe, audio, Wi-Fi, and USB power management.
+[profiles.ac-performance.system]
+pcie_aspm = "default"                   # default | performance | powersave | powersupersave
+pci_runtime_pm = "on"                   # "auto" | "on" across PCI devices
+pci_pm_exclude_drivers = ["mt7921e", "mt7925e", "amdgpu"]  # Drivers kept at power/control=on
+# pci_pm_exclude_devices = ["0000:04:00.0"]                # Specific PCI BDFs excluded from runtime PM
+audio_power_save_sec = 0                # snd_hda_intel power_save timeout (0 = disabled)
+# wifi_power_save = false               # `iw dev <iface> set power_save on|off`
+# usb_autosuspend = false               # USB autosuspend (HID devices are automatically excluded)
+
+# Internal display backlight brightness.
+[profiles.ac-performance.display]
+brightness_percent = 80                 # 1..100
+
+# Wayland compositor integration (via /usr/local/lib/pwrctl/wm-hook.sh).
+[profiles.ac-performance.wm]
+enabled = true
+compositor = "auto"                     # auto | niri | hyprland | sway | wlr-randr
+detach_dgpu_outputs = false             # Disable outputs driven by dGPU
+refresh_rate_hz = 144                   # Target refresh rate for internal display
+output_name = "eDP-1"                   # Output name (defaults to detected internal panel)
+gpu_env = "auto"                        # "auto" (default GPU) | "igpu" (force Vulkan to iGPU)
+
+[profiles.eco-work]
+description = "Balanced battery profile: boost on, 20W TDP, 60 Hz"
+platform_profile = "balanced"
+
+[profiles.eco-work.cpu]
+governor = "powersave"
+epp = "balance_power"
+boost = true
+min_freq_khz = 400000
+max_freq_khz = 3600000
+
+[profiles.eco-work.ryzenadj]
+stapm_limit_mw = 20000
+slow_limit_mw = 25000
+fast_limit_mw = 30000
+tctl_temp_c = 78
+mode = "power_saving"
+
+[profiles.eco-work.igpu]
+dpm_level = "auto"
+dpm_state = "battery"
+panel_power_savings = 2
+
+[profiles.eco-work.dgpu]
+rtd3_runtime_pm = "auto"
+
+[profiles.eco-work.system]
+pcie_aspm = "powersupersave"
+pci_runtime_pm = "auto"
+pci_pm_exclude_drivers = ["mt7921e", "mt7925e", "amdgpu"]
+audio_power_save_sec = 5
+
+[profiles.eco-work.display]
+brightness_percent = 50
+
+[profiles.eco-work.wm]
+enabled = true
+compositor = "auto"
+detach_dgpu_outputs = true
+refresh_rate_hz = 60
+output_name = "eDP-1"
+gpu_env = "igpu"
+
+[profiles.ultra-eco]
+description = "Maximum battery life: boost off, 12W TDP, 60 Hz, low brightness"
+platform_profile = "low-power"
+
+[profiles.ultra-eco.cpu]
+governor = "powersave"
+epp = "power"
+boost = false
+min_freq_khz = 400000
+max_freq_khz = 2200000
+
+[profiles.ultra-eco.ryzenadj]
+stapm_limit_mw = 12000
+slow_limit_mw = 15000
+fast_limit_mw = 18000
+tctl_temp_c = 72
+mode = "power_saving"
+
+[profiles.ultra-eco.igpu]
+dpm_level = "low"
+dpm_state = "battery"
+panel_power_savings = 3
+
+[profiles.ultra-eco.dgpu]
+rtd3_runtime_pm = "auto"
+
+[profiles.ultra-eco.system]
+pcie_aspm = "powersupersave"
+pci_runtime_pm = "auto"
+pci_pm_exclude_drivers = ["mt7921e", "mt7925e", "amdgpu"]
+audio_power_save_sec = 10
+
+[profiles.ultra-eco.display]
+brightness_percent = 30
+
+[profiles.ultra-eco.wm]
+enabled = true
+compositor = "auto"
+detach_dgpu_outputs = true
+refresh_rate_hz = 60
+output_name = "eDP-1"
+gpu_env = "igpu"
