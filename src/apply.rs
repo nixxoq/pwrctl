@@ -239,38 +239,16 @@ fn trigger_matches(rule: &TriggerRule, ctx: &TriggerContext) -> bool {
         TriggerPower::Ac => ctx.ac_online,
         TriggerPower::Battery => !ctx.ac_online,
     };
-    if !power_ok {
-        return false;
-    }
-
-    if let Some(below) = rule.battery_below {
-        let Some(cap) = ctx.battery_capacity_pct else {
-            return false;
-        };
-        if cap > below {
-            return false;
-        }
-    }
-
-    if let Some(above) = rule.battery_above {
-        let Some(cap) = ctx.battery_capacity_pct else {
-            return false;
-        };
-        if cap < above {
-            return false;
-        }
-    }
-
-    if let Some(temp_thresh) = rule.temp_above_c {
-        let Some(temp) = ctx.cpu_temp_c else {
-            return false;
-        };
-        if temp < temp_thresh {
-            return false;
-        }
-    }
-
-    true
+    power_ok
+        && rule
+            .battery_below
+            .is_none_or(|b| ctx.battery_capacity_pct.is_some_and(|c| c <= b))
+        && rule
+            .battery_above
+            .is_none_or(|a| ctx.battery_capacity_pct.is_some_and(|c| c >= a))
+        && rule
+            .temp_above_c
+            .is_none_or(|t| ctx.cpu_temp_c.is_some_and(|c| c >= t))
 }
 
 fn proc_holds_dgpu(proc_dir: &Path, dgpu: &DGpuDevice, include_card: bool) -> bool {
@@ -395,12 +373,11 @@ pub fn apply_profile(
     if let Some(platform) = &profile.platform_profile {
         match sysfs::find_platform_profile_path() {
             Some(path) => reports.push(sysfs::write_sysfs(&path, platform, mode)),
-            None => reports.push(KnobReport {
-                target: "platform_profile".to_string(),
-                value: platform.clone(),
-                outcome: KnobOutcome::Skipped,
-                detail: Some("no platform_profile sysfs node found".to_string()),
-            }),
+            None => reports.push(KnobReport::skipped(
+                "platform_profile",
+                platform,
+                "no platform_profile sysfs node found",
+            )),
         }
     }
 
@@ -467,12 +444,11 @@ pub fn apply_profile(
                     mode,
                 ));
             } else {
-                reports.push(KnobReport {
-                    target: "wm-hook:detach-dgpu-outputs".to_string(),
-                    value: comp.to_string(),
-                    outcome: KnobOutcome::Skipped,
-                    detail: Some("dGPU has no DRM card node".to_string()),
-                });
+                reports.push(KnobReport::skipped(
+                    "wm-hook:detach-dgpu-outputs",
+                    comp,
+                    "dGPU has no DRM card node",
+                ));
             }
         }
         if let Some(hz) = wm_cfg.refresh_rate_hz {
@@ -534,12 +510,11 @@ pub fn apply_profile(
 fn apply_cpu(cpu: &CpuConfig, hw: &HardwareInfo, mode: ApplyMode, reports: &mut Vec<KnobReport>) {
     let cpu_dirs = sysfs::list_online_cpu_dirs();
     if cpu_dirs.is_empty() {
-        reports.push(KnobReport {
-            target: "cpu".to_string(),
-            value: String::new(),
-            outcome: KnobOutcome::Warning,
-            detail: Some("no cpufreq directories found".to_string()),
-        });
+        reports.push(KnobReport::warning(
+            "cpu",
+            "",
+            "no cpufreq directories found",
+        ));
         return;
     }
 
@@ -603,7 +578,7 @@ fn apply_intel_rapl(
 }
 
 fn apply_cpu_freq_bounds(
-    cpu_dirs: &[std::path::PathBuf],
+    cpu_dirs: &[PathBuf],
     min_khz: Option<u64>,
     max_khz: Option<u64>,
     mode: ApplyMode,
@@ -618,27 +593,22 @@ fn apply_cpu_freq_bounds(
             for dir in cpu_dirs {
                 let current_max = sysfs::read_u64(&dir.join("scaling_max_freq")).unwrap_or(0);
                 // Raise max before raising min if new_min > current_max, so kernel accepts both.
-                if min_val > current_max {
-                    if sysfs::write_sysfs(&dir.join("scaling_max_freq"), &max_str, mode).outcome
-                        == KnobOutcome::Warning
-                    {
-                        max_warns += 1;
-                    }
-                    if sysfs::write_sysfs(&dir.join("scaling_min_freq"), &min_str, mode).outcome
-                        == KnobOutcome::Warning
-                    {
-                        min_warns += 1;
-                    }
+                let order = if min_val > current_max {
+                    [
+                        ("scaling_max_freq", &max_str, &mut max_warns),
+                        ("scaling_min_freq", &min_str, &mut min_warns),
+                    ]
                 } else {
-                    if sysfs::write_sysfs(&dir.join("scaling_min_freq"), &min_str, mode).outcome
+                    [
+                        ("scaling_min_freq", &min_str, &mut min_warns),
+                        ("scaling_max_freq", &max_str, &mut max_warns),
+                    ]
+                };
+                for (file, val, warns) in order {
+                    if sysfs::write_sysfs(&dir.join(file), val, mode).outcome
                         == KnobOutcome::Warning
                     {
-                        min_warns += 1;
-                    }
-                    if sysfs::write_sysfs(&dir.join("scaling_max_freq"), &max_str, mode).outcome
-                        == KnobOutcome::Warning
-                    {
-                        max_warns += 1;
+                        *warns += 1;
                     }
                 }
             }
@@ -692,43 +662,30 @@ fn aggregate_cpu_report(
     mode: ApplyMode,
 ) -> KnobReport {
     if mode == ApplyMode::DryRun {
-        return KnobReport {
-            target: target.to_string(),
-            value: value.to_string(),
-            outcome: KnobOutcome::DryRun,
-            detail: None,
-        };
+        return KnobReport::dry_run(target, value, None);
     }
     if warn_count > 0 {
-        KnobReport {
-            target: target.to_string(),
-            value: value.to_string(),
-            outcome: KnobOutcome::Warning,
-            detail: Some(format!("{warn_count} CPU(s) returned write error")),
-        }
+        KnobReport::warning(
+            target,
+            value,
+            format!("{warn_count} CPU(s) returned write error"),
+        )
     } else {
-        KnobReport {
-            target: target.to_string(),
-            value: value.to_string(),
-            outcome: KnobOutcome::Applied,
-            detail: None,
-        }
+        KnobReport::applied(target, value, None)
     }
 }
 
 fn apply_ryzenadj(cfg: &RyzenAdjConfig, mode: ApplyMode) -> KnobReport {
     let mut args = Vec::new();
-    if let Some(stapm) = cfg.stapm_limit_mw {
-        args.push(format!("--stapm-limit={stapm}"));
-    }
-    if let Some(slow) = cfg.slow_limit_mw {
-        args.push(format!("--slow-limit={slow}"));
-    }
-    if let Some(fast) = cfg.fast_limit_mw {
-        args.push(format!("--fast-limit={fast}"));
-    }
-    if let Some(tctl) = cfg.tctl_temp_c {
-        args.push(format!("--tctl-temp={tctl}"));
+    for (val, flag) in [
+        (cfg.stapm_limit_mw, "--stapm-limit"),
+        (cfg.slow_limit_mw, "--slow-limit"),
+        (cfg.fast_limit_mw, "--fast-limit"),
+        (cfg.tctl_temp_c, "--tctl-temp"),
+    ] {
+        if let Some(v) = val {
+            args.push(format!("{flag}={v}"));
+        }
     }
     if let Some(adj_mode) = cfg.mode {
         match adj_mode {
@@ -739,39 +696,17 @@ fn apply_ryzenadj(cfg: &RyzenAdjConfig, mode: ApplyMode) -> KnobReport {
 
     let joined = args.join(" ");
     if args.is_empty() {
-        return KnobReport {
-            target: RYZENADJ_BIN.to_string(),
-            value: String::new(),
-            outcome: KnobOutcome::Skipped,
-            detail: Some("no ryzenadj parameters specified".to_string()),
-        };
+        return KnobReport::skipped(RYZENADJ_BIN, "", "no ryzenadj parameters specified");
     }
-
     if !Path::new(RYZENADJ_BIN).exists() {
-        return KnobReport {
-            target: RYZENADJ_BIN.to_string(),
-            value: joined,
-            outcome: KnobOutcome::Skipped,
-            detail: Some("ryzenadj binary not found".to_string()),
-        };
+        return KnobReport::skipped(RYZENADJ_BIN, joined, "ryzenadj binary not found");
     }
-
     if mode == ApplyMode::DryRun {
-        return KnobReport {
-            target: RYZENADJ_BIN.to_string(),
-            value: joined,
-            outcome: KnobOutcome::DryRun,
-            detail: None,
-        };
+        return KnobReport::dry_run(RYZENADJ_BIN, joined, None);
     }
 
     match Command::new(RYZENADJ_BIN).args(&args).output() {
-        Ok(out) if out.status.success() => KnobReport {
-            target: RYZENADJ_BIN.to_string(),
-            value: joined,
-            outcome: KnobOutcome::Applied,
-            detail: None,
-        },
+        Ok(out) if out.status.success() => KnobReport::applied(RYZENADJ_BIN, joined, None),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let detail = if stderr.is_empty() {
@@ -779,19 +714,9 @@ fn apply_ryzenadj(cfg: &RyzenAdjConfig, mode: ApplyMode) -> KnobReport {
             } else {
                 stderr
             };
-            KnobReport {
-                target: RYZENADJ_BIN.to_string(),
-                value: joined,
-                outcome: KnobOutcome::Warning,
-                detail: Some(detail),
-            }
+            KnobReport::warning(RYZENADJ_BIN, joined, detail)
         }
-        Err(err) => KnobReport {
-            target: RYZENADJ_BIN.to_string(),
-            value: joined,
-            outcome: KnobOutcome::Warning,
-            detail: Some(err.to_string()),
-        },
+        Err(err) => KnobReport::warning(RYZENADJ_BIN, joined, err.to_string()),
     }
 }
 
@@ -826,12 +751,11 @@ fn apply_igpu(
     if let Some(abm) = igpu.panel_power_savings {
         match sysfs::find_edp_abm_path() {
             Some(path) => reports.push(sysfs::write_sysfs(&path, &abm.to_string(), mode)),
-            None => reports.push(KnobReport {
-                target: "panel_power_savings".to_string(),
-                value: abm.to_string(),
-                outcome: KnobOutcome::Skipped,
-                detail: Some("eDP ABM sysfs node not found".to_string()),
-            }),
+            None => reports.push(KnobReport::skipped(
+                "panel_power_savings",
+                abm.to_string(),
+                "eDP ABM sysfs node not found",
+            )),
         }
     }
 }
@@ -896,16 +820,12 @@ fn apply_system(
                 updated += 1;
             }
         }
-        reports.push(KnobReport {
-            target: "pci/*/power/control".to_string(),
-            value: pci_pm.as_str().to_string(),
-            outcome: if mode == ApplyMode::DryRun {
-                KnobOutcome::DryRun
-            } else {
-                KnobOutcome::Applied
-            },
-            detail: Some(format!("{updated} devices updated, {skipped} excluded")),
-        });
+        reports.push(KnobReport::for_mode(
+            mode,
+            "pci/*/power/control",
+            pci_pm.as_str(),
+            Some(format!("{updated} devices updated, {skipped} excluded")),
+        ));
     }
 
     if let Some(sec) = sys.audio_power_save_sec {
@@ -986,18 +906,14 @@ fn apply_usb_autosuspend(enabled: bool, mode: ApplyMode, reports: &mut Vec<KnobR
             updated += 1;
         }
     }
-    reports.push(KnobReport {
-        target: "usb/*/power/control".to_string(),
-        value: val.to_string(),
-        outcome: if mode == ApplyMode::DryRun {
-            KnobOutcome::DryRun
-        } else {
-            KnobOutcome::Applied
-        },
-        detail: Some(format!(
+    reports.push(KnobReport::for_mode(
+        mode,
+        "usb/*/power/control",
+        val,
+        Some(format!(
             "{updated} devices updated, {hid_skipped} HID excluded"
         )),
-    });
+    ));
 }
 
 fn is_usb_hid_device(usb_dev: &Path) -> bool {
@@ -1020,12 +936,11 @@ fn apply_brightness(
     reports: &mut Vec<KnobReport>,
 ) {
     let Some(bl_dir) = hw.backlight_dir.as_ref() else {
-        reports.push(KnobReport {
-            target: "backlight".to_string(),
-            value: format!("{percent}%"),
-            outcome: KnobOutcome::Skipped,
-            detail: Some("no backlight device found".to_string()),
-        });
+        reports.push(KnobReport::skipped(
+            "backlight",
+            format!("{percent}%"),
+            "no backlight device found",
+        ));
         return;
     };
     let Some(max_bl) = sysfs::read_u64(&bl_dir.join("max_brightness")) else {
@@ -1063,6 +978,20 @@ fn partition_dgpu_holders(
     (targets, protected)
 }
 
+pub fn format_holders(holders: &[ProcessHolder]) -> String {
+    holders
+        .iter()
+        .map(|h| format!("{}({})", h.comm, h.pid))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn send_signal(pid: u32, sig: &str) {
+    let _ = Command::new("/usr/bin/kill")
+        .args([sig, &pid.to_string()])
+        .status();
+}
+
 fn apply_dgpu_force(
     dgpu_cfg: Option<&DGpuConfig>,
     hw: &HardwareInfo,
@@ -1081,44 +1010,30 @@ fn apply_dgpu_force(
     let (targets, protected) = partition_dgpu_holders(holders, &protected_names, process::id());
 
     if !protected.is_empty() {
-        let names: Vec<String> = protected
-            .iter()
-            .map(|h| format!("{}({})", h.comm, h.pid))
-            .collect();
-        reports.push(KnobReport {
-            target: "dgpu:protected".to_string(),
-            value: names.join(", "),
-            outcome: KnobOutcome::Skipped,
-            detail: Some("protected from --force kill".to_string()),
-        });
+        reports.push(KnobReport::skipped(
+            "dgpu:protected",
+            format_holders(&protected),
+            "protected from --force kill",
+        ));
     }
 
     if mode == ApplyMode::DryRun {
         let target_desc = if targets.is_empty() {
             "none".to_string()
         } else {
-            targets
-                .iter()
-                .map(|h| format!("{}({})", h.comm, h.pid))
-                .collect::<Vec<_>>()
-                .join(", ")
+            format_holders(&targets)
         };
-        reports.push(KnobReport {
-            target: "dgpu:force_kill".to_string(),
-            value: target_desc,
-            outcome: KnobOutcome::DryRun,
-            detail: Some(format!("pci_remove_on_fail={pci_remove_on_fail}")),
-        });
+        reports.push(KnobReport::dry_run(
+            "dgpu:force_kill",
+            target_desc,
+            Some(format!("pci_remove_on_fail={pci_remove_on_fail}")),
+        ));
         return;
     }
 
     if !targets.is_empty() {
-        let mut killed = Vec::new();
         for target in &targets {
-            let _ = Command::new("/usr/bin/kill")
-                .args(["-TERM", &target.pid.to_string()])
-                .status();
-            killed.push(format!("{}({})", target.comm, target.pid));
+            send_signal(target.pid, "-TERM");
         }
 
         for _ in 0..10 {
@@ -1132,13 +1047,12 @@ fn apply_dgpu_force(
         }
 
         let mut sigkilled = Vec::new();
-        for target in &targets {
-            if Path::new("/proc").join(target.pid.to_string()).exists() {
-                let _ = Command::new("/usr/bin/kill")
-                    .args(["-KILL", &target.pid.to_string()])
-                    .status();
-                sigkilled.push(format!("{}({})", target.comm, target.pid));
-            }
+        for target in targets
+            .iter()
+            .filter(|t| Path::new("/proc").join(t.pid.to_string()).exists())
+        {
+            send_signal(target.pid, "-KILL");
+            sigkilled.push(target.clone());
         }
         if !sigkilled.is_empty() {
             thread::sleep(Duration::from_millis(300));
@@ -1147,14 +1061,13 @@ fn apply_dgpu_force(
         let detail = if sigkilled.is_empty() {
             "terminated with SIGTERM".to_string()
         } else {
-            format!("escalated to SIGKILL for: {}", sigkilled.join(", "))
+            format!("escalated to SIGKILL for: {}", format_holders(&sigkilled))
         };
-        reports.push(KnobReport {
-            target: "dgpu:force_kill".to_string(),
-            value: killed.join(", "),
-            outcome: KnobOutcome::Applied,
-            detail: Some(detail),
-        });
+        reports.push(KnobReport::applied(
+            "dgpu:force_kill",
+            format_holders(&targets),
+            Some(detail),
+        ));
     }
 
     for addr in dgpu_hw.pci_pm_addrs() {
@@ -1177,12 +1090,11 @@ fn apply_dgpu_force(
     }
 
     if suspended {
-        reports.push(KnobReport {
-            target: "dgpu:sleep".to_string(),
-            value: "D3cold (suspended)".to_string(),
-            outcome: KnobOutcome::Applied,
-            detail: None,
-        });
+        reports.push(KnobReport::applied(
+            "dgpu:sleep",
+            "D3cold (suspended)",
+            None,
+        ));
     } else if pci_remove_on_fail {
         let mut all_ok = true;
         if let Some(aud) = &dgpu_hw.audio_pci_addr {
@@ -1201,23 +1113,27 @@ fn apply_dgpu_force(
             ApplyMode::Live,
         );
         all_ok &= r_gpu.outcome == KnobOutcome::Applied;
-        reports.push(KnobReport {
-            target: "dgpu:pci_remove".to_string(),
-            value: format!("removed {}", dgpu_hw.gpu.pci_addr),
-            outcome: if all_ok {
-                KnobOutcome::Applied
-            } else {
-                KnobOutcome::Warning
-            },
-            detail: Some("dGPU remained active; removed from PCI bus until rescan".to_string()),
-        });
+        let detail = "dGPU remained active; removed from PCI bus until rescan";
+        let report = if all_ok {
+            KnobReport::applied(
+                "dgpu:pci_remove",
+                format!("removed {}", dgpu_hw.gpu.pci_addr),
+                Some(detail.to_string()),
+            )
+        } else {
+            KnobReport::warning(
+                "dgpu:pci_remove",
+                format!("removed {}", dgpu_hw.gpu.pci_addr),
+                detail,
+            )
+        };
+        reports.push(report);
     } else {
-        reports.push(KnobReport {
-            target: "dgpu:sleep".to_string(),
-            value: sysfs::read_trimmed(&rt_path).unwrap_or_else(|| "unknown".to_string()),
-            outcome: KnobOutcome::Warning,
-            detail: Some("dGPU still active (protected process may hold GPU device)".to_string()),
-        });
+        reports.push(KnobReport::warning(
+            "dgpu:sleep",
+            sysfs::read_trimmed(&rt_path).unwrap_or_else(|| "unknown".to_string()),
+            "dGPU still active (protected process may hold GPU device)",
+        ));
     }
 }
 
