@@ -19,6 +19,24 @@ pub struct DiagnosticCheck {
     pub message: String,
 }
 
+impl DiagnosticCheck {
+    fn pass(name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            level: CheckLevel::Pass,
+            message: message.into(),
+        }
+    }
+
+    fn warn(name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            level: CheckLevel::Warn,
+            message: message.into(),
+        }
+    }
+}
+
 pub fn run_diagnostics(config_path: &Path, hw: &HardwareInfo) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
 
@@ -68,19 +86,17 @@ fn check_conflicting_service(service: &str, reason: &str, checks: &mut Vec<Diagn
     let (active, enabled) = systemctl_unit_state(service);
 
     if active == "active" || enabled == "enabled" {
-        checks.push(DiagnosticCheck {
-            name: service.to_string(),
-            level: CheckLevel::Warn,
-            message: format!(
+        checks.push(DiagnosticCheck::warn(
+            service,
+            format!(
                 "service is {active}/{enabled} — {reason} (run: sudo systemctl disable --now {service})"
             ),
-        });
+        ));
     } else {
-        checks.push(DiagnosticCheck {
-            name: service.to_string(),
-            level: CheckLevel::Pass,
-            message: format!("inactive/disabled ({active}/{enabled})"),
-        });
+        checks.push(DiagnosticCheck::pass(
+            service,
+            format!("inactive/disabled ({active}/{enabled})"),
+        ));
     }
 }
 
@@ -94,16 +110,14 @@ fn check_dgpu_rtd3(
             .join(aud_addr)
             .join("power/control");
         match sysfs::read_trimmed(&ctrl_path).as_deref() {
-            Some("auto") => checks.push(DiagnosticCheck {
-                name: format!("dGPU Audio PM ({aud_addr})"),
-                level: CheckLevel::Pass,
-                message: "power/control=auto (allows dGPU D3cold)".to_string(),
-            }),
-            Some(other) => checks.push(DiagnosticCheck {
-                name: format!("dGPU Audio PM ({aud_addr})"),
-                level: CheckLevel::Warn,
-                message: format!("power/control={other} — blocks dGPU from entering D3cold"),
-            }),
+            Some("auto") => checks.push(DiagnosticCheck::pass(
+                format!("dGPU Audio PM ({aud_addr})"),
+                "power/control=auto (allows dGPU D3cold)",
+            )),
+            Some(other) => checks.push(DiagnosticCheck::warn(
+                format!("dGPU Audio PM ({aud_addr})"),
+                format!("power/control={other} — blocks dGPU from entering D3cold"),
+            )),
             None => {}
         }
     }
@@ -112,40 +126,34 @@ fn check_dgpu_rtd3(
     let dgpu_state = sysfs::read_trimmed(&dgpu_dir.join("power_state"));
     let dgpu_rt = sysfs::read_trimmed(&dgpu_dir.join("power/runtime_status"));
     if dgpu_rt.as_deref() == Some("suspended") {
-        checks.push(DiagnosticCheck {
-            name: format!("{} Runtime State", dgpu.gpu.display_name),
-            level: CheckLevel::Pass,
-            message: format!("suspended ({})", dgpu_state.as_deref().unwrap_or("D3cold")),
-        });
+        checks.push(DiagnosticCheck::pass(
+            format!("{} Runtime State", dgpu.gpu.display_name),
+            format!("suspended ({})", dgpu_state.as_deref().unwrap_or("D3cold")),
+        ));
     } else {
-        let holders: Vec<String> = apply::find_dgpu_holders(hw)
-            .into_iter()
-            .map(|h| format!("{}({})", h.comm, h.pid))
-            .collect();
+        let holders = apply::find_dgpu_holders(hw);
         let holder_msg = if holders.is_empty() {
             "no open GPU handles visible to current user".to_string()
         } else {
-            format!("held open by: {}", holders.join(", "))
+            format!("held open by: {}", apply::format_holders(&holders))
         };
-        checks.push(DiagnosticCheck {
-            name: format!("{} Runtime State", dgpu.gpu.display_name),
-            level: CheckLevel::Warn,
-            message: format!(
+        checks.push(DiagnosticCheck::warn(
+            format!("{} Runtime State", dgpu.gpu.display_name),
+            format!(
                 "currently {} / {} ({holder_msg})",
                 dgpu_state.as_deref().unwrap_or("?"),
                 dgpu_rt.as_deref().unwrap_or("?")
             ),
-        });
+        ));
     }
 }
 
 fn check_nvidia_params(checks: &mut Vec<DiagnosticCheck>) {
     let Ok(raw) = fs::read_to_string("/proc/driver/nvidia/params") else {
-        checks.push(DiagnosticCheck {
-            name: "NVIDIA Driver Params".to_string(),
-            level: CheckLevel::Warn,
-            message: "/proc/driver/nvidia/params unreadable".to_string(),
-        });
+        checks.push(DiagnosticCheck::warn(
+            "NVIDIA Driver Params",
+            "/proc/driver/nvidia/params unreadable",
+        ));
         return;
     };
     let mut dpm = None;
@@ -160,19 +168,17 @@ fn check_nvidia_params(checks: &mut Vec<DiagnosticCheck>) {
     let dpm_val = dpm.as_deref().unwrap_or("?");
     let s0ix_val = s0ix.as_deref().unwrap_or("?");
     if (dpm_val == "2" || dpm_val == "3") && s0ix_val == "1" {
-        checks.push(DiagnosticCheck {
-            name: "NVIDIA RTD3 / S0ix".to_string(),
-            level: CheckLevel::Pass,
-            message: format!("DynamicPowerManagement={dpm_val}, S0ix={s0ix_val}"),
-        });
+        checks.push(DiagnosticCheck::pass(
+            "NVIDIA RTD3 / S0ix",
+            format!("DynamicPowerManagement={dpm_val}, S0ix={s0ix_val}"),
+        ));
     } else {
-        checks.push(DiagnosticCheck {
-            name: "NVIDIA RTD3 / S0ix".to_string(),
-            level: CheckLevel::Warn,
-            message: format!(
+        checks.push(DiagnosticCheck::warn(
+            "NVIDIA RTD3 / S0ix",
+            format!(
                 "DynamicPowerManagement={dpm_val}, S0ix={s0ix_val} (install 99-pwrctl-nvidia.conf + rebuild initramfs)"
             ),
-        });
+        ));
     }
 }
 
@@ -180,17 +186,15 @@ fn check_aspm(checks: &mut Vec<DiagnosticCheck>) {
     match sysfs::read_trimmed(Path::new("/sys/module/pcie_aspm/parameters/policy")) {
         Some(raw) => {
             let active = telemetry::extract_active_bracketed(&raw);
-            checks.push(DiagnosticCheck {
-                name: "PCIe ASPM Policy".to_string(),
-                level: CheckLevel::Pass,
-                message: format!("active={active}"),
-            });
+            checks.push(DiagnosticCheck::pass(
+                "PCIe ASPM Policy",
+                format!("active={active}"),
+            ));
         }
-        None => checks.push(DiagnosticCheck {
-            name: "PCIe ASPM Policy".to_string(),
-            level: CheckLevel::Warn,
-            message: "pcie_aspm sysfs policy not available".to_string(),
-        }),
+        None => checks.push(DiagnosticCheck::warn(
+            "PCIe ASPM Policy",
+            "pcie_aspm sysfs policy not available",
+        )),
     }
 }
 
@@ -200,57 +204,46 @@ fn check_cpu_driver(hw: &HardwareInfo, checks: &mut Vec<DiagnosticCheck>) {
     ))
     .unwrap_or_else(|| "unknown".to_string());
     let detail = match hw.cpu_vendor {
-        CpuVendor::Amd => {
-            let status =
-                sysfs::read_trimmed(Path::new("/sys/devices/system/cpu/amd_pstate/status"))
-                    .unwrap_or_else(|| "unknown".to_string());
-            format!("{driver} (amd_pstate={status})")
-        }
-        CpuVendor::Intel => {
-            let status =
-                sysfs::read_trimmed(Path::new("/sys/devices/system/cpu/intel_pstate/status"))
-                    .unwrap_or_else(|| "unknown".to_string());
-            format!("{driver} (intel_pstate={status})")
-        }
-        CpuVendor::Unknown => driver,
-    };
-    checks.push(DiagnosticCheck {
-        name: "CPU Scaling Driver".to_string(),
-        level: CheckLevel::Pass,
-        message: detail,
+        CpuVendor::Amd => Some(("amd_pstate", "/sys/devices/system/cpu/amd_pstate/status")),
+        CpuVendor::Intel => Some((
+            "intel_pstate",
+            "/sys/devices/system/cpu/intel_pstate/status",
+        )),
+        CpuVendor::Unknown => None,
+    }
+    .map_or(driver.clone(), |(label, path)| {
+        let status = sysfs::read_trimmed(Path::new(path)).unwrap_or_else(|| "unknown".to_string());
+        format!("{driver} ({label}={status})")
     });
+    checks.push(DiagnosticCheck::pass("CPU Scaling Driver", detail));
 }
 
 fn check_tdp_backend(hw: &HardwareInfo, checks: &mut Vec<DiagnosticCheck>) {
     match hw.cpu_vendor {
         CpuVendor::Amd => {
             if Path::new("/usr/bin/ryzenadj").exists() {
-                checks.push(DiagnosticCheck {
-                    name: "TDP Backend (ryzenadj)".to_string(),
-                    level: CheckLevel::Pass,
-                    message: "/usr/bin/ryzenadj installed".to_string(),
-                });
+                checks.push(DiagnosticCheck::pass(
+                    "TDP Backend (ryzenadj)",
+                    "/usr/bin/ryzenadj installed",
+                ));
             } else {
-                checks.push(DiagnosticCheck {
-                    name: "TDP Backend (ryzenadj)".to_string(),
-                    level: CheckLevel::Warn,
-                    message: "/usr/bin/ryzenadj missing (PPT/STAPM limits skipped)".to_string(),
-                });
+                checks.push(DiagnosticCheck::warn(
+                    "TDP Backend (ryzenadj)",
+                    "/usr/bin/ryzenadj missing (PPT/STAPM limits skipped)",
+                ));
             }
         }
         CpuVendor::Intel => {
             if let Some(dir) = &hw.intel_rapl_dir {
-                checks.push(DiagnosticCheck {
-                    name: "TDP Backend (Intel RAPL)".to_string(),
-                    level: CheckLevel::Pass,
-                    message: dir.display().to_string(),
-                });
+                checks.push(DiagnosticCheck::pass(
+                    "TDP Backend (Intel RAPL)",
+                    dir.display().to_string(),
+                ));
             } else {
-                checks.push(DiagnosticCheck {
-                    name: "TDP Backend (Intel RAPL)".to_string(),
-                    level: CheckLevel::Warn,
-                    message: "/sys/class/powercap/intel-rapl:0 not available".to_string(),
-                });
+                checks.push(DiagnosticCheck::warn(
+                    "TDP Backend (Intel RAPL)",
+                    "/sys/class/powercap/intel-rapl:0 not available",
+                ));
             }
         }
         CpuVendor::Unknown => {}
@@ -266,20 +259,18 @@ fn check_wifi_stability(hw: &HardwareInfo, checks: &mut Vec<DiagnosticCheck>) {
                     .join("power/control"),
             );
             if ctrl.as_deref() == Some("on") {
-                checks.push(DiagnosticCheck {
-                    name: format!("Wi-Fi {drv} Stability"),
-                    level: CheckLevel::Pass,
-                    message: format!("{addr} power/control=on (excluded from PCI runtime PM)"),
-                });
+                checks.push(DiagnosticCheck::pass(
+                    format!("Wi-Fi {drv} Stability"),
+                    format!("{addr} power/control=on (excluded from PCI runtime PM)"),
+                ));
             } else {
-                checks.push(DiagnosticCheck {
-                    name: format!("Wi-Fi {drv} Stability"),
-                    level: CheckLevel::Warn,
-                    message: format!(
+                checks.push(DiagnosticCheck::warn(
+                    format!("Wi-Fi {drv} Stability"),
+                    format!(
                         "{addr} power/control={} (recommend 'on' to prevent dropouts)",
                         ctrl.as_deref().unwrap_or("N/A")
                     ),
-                });
+                ));
             }
         }
     }
@@ -288,19 +279,17 @@ fn check_wifi_stability(hw: &HardwareInfo, checks: &mut Vec<DiagnosticCheck>) {
 fn check_timer(checks: &mut Vec<DiagnosticCheck>) {
     let (active, enabled) = systemctl_unit_state("pwrctl-auto.timer");
     if active == "active" && enabled == "enabled" {
-        checks.push(DiagnosticCheck {
-            name: "pwrctl-auto.timer".to_string(),
-            level: CheckLevel::Pass,
-            message: "active/enabled (30s trigger polling)".to_string(),
-        });
+        checks.push(DiagnosticCheck::pass(
+            "pwrctl-auto.timer",
+            "active/enabled (30s trigger polling)",
+        ));
     } else {
-        checks.push(DiagnosticCheck {
-            name: "pwrctl-auto.timer".to_string(),
-            level: CheckLevel::Warn,
-            message: format!(
+        checks.push(DiagnosticCheck::warn(
+            "pwrctl-auto.timer",
+            format!(
                 "status={active}/{enabled} (enable with: sudo systemctl enable --now pwrctl-auto.timer)"
             ),
-        });
+        ));
     }
 }
 
@@ -336,17 +325,12 @@ fn check_config_layers(config_path: &Path, hw: &HardwareInfo, checks: &mut Vec<D
 
     for (path, label) in expected {
         if path.exists() {
-            checks.push(DiagnosticCheck {
-                name: label.to_string(),
-                level: CheckLevel::Pass,
-                message: path.display().to_string(),
-            });
+            checks.push(DiagnosticCheck::pass(label, path.display().to_string()));
         } else {
-            checks.push(DiagnosticCheck {
-                name: label.to_string(),
-                level: CheckLevel::Warn,
-                message: format!("missing {}", path.display()),
-            });
+            checks.push(DiagnosticCheck::warn(
+                label,
+                format!("missing {}", path.display()),
+            ));
         }
     }
 
@@ -356,11 +340,7 @@ fn check_config_layers(config_path: &Path, hw: &HardwareInfo, checks: &mut Vec<D
         } else {
             "not created yet (optional: run 'pwrctl init-config')".to_string()
         };
-        checks.push(DiagnosticCheck {
-            name: "User config".to_string(),
-            level: CheckLevel::Pass,
-            message: msg,
-        });
+        checks.push(DiagnosticCheck::pass("User config", msg));
     }
     if let Some(u_dir) = user_dropin {
         let count = fs::read_dir(&u_dir).ok().map_or(0, |entries| {
@@ -369,10 +349,9 @@ fn check_config_layers(config_path: &Path, hw: &HardwareInfo, checks: &mut Vec<D
                 .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("toml"))
                 .count()
         });
-        checks.push(DiagnosticCheck {
-            name: "User profiles.d".to_string(),
-            level: CheckLevel::Pass,
-            message: format!("{} ({count} drop-in file(s))", u_dir.display()),
-        });
+        checks.push(DiagnosticCheck::pass(
+            "User profiles.d",
+            format!("{} ({count} drop-in file(s))", u_dir.display()),
+        ));
     }
 }
