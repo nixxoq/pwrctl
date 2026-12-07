@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply pwrctl power profile based on AC/battery state
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pwrctl auto
+
+[Install]
+WantedBy=multi-user.target
