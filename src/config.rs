@@ -271,55 +271,89 @@ pub fn default_config() -> Config {
     default_config_for_hw(&HardwareInfo::detect())
 }
 
-fn build_ryzen(
-    vendor: CpuVendor,
-    stapm: u32,
-    slow: u32,
-    fast: u32,
-    tctl: u32,
-    mode: RyzenAdjMode,
-) -> Option<RyzenAdjConfig> {
-    (vendor == CpuVendor::Amd).then_some(RyzenAdjConfig {
-        stapm_limit_mw: Some(stapm),
-        slow_limit_mw: Some(slow),
-        fast_limit_mw: Some(fast),
-        tctl_temp_c: Some(tctl),
-        mode: Some(mode),
-    })
+struct ProfileTemplate<'a> {
+    description: String,
+    platform_profile: &'a str,
+    epp: &'a str,
+    boost: bool,
+    min_freq_khz: u64,
+    max_freq_khz: u64,
+    ryzen: (u32, u32, u32, u32, RyzenAdjMode),
+    rapl: (u32, u32),
+    igpu: (&'a str, &'a str, u8),
+    aspm: &'a str,
+    pci_pm: PciPmControl,
+    exclude_drivers: Vec<String>,
+    audio_save_sec: u32,
+    brightness_pct: u8,
+    detach_dgpu: bool,
+    refresh_hz: Option<u32>,
+    gpu_env: Option<&'a str>,
 }
 
-fn build_rapl(vendor: CpuVendor, pl1: u32, pl2: u32) -> Option<IntelRaplConfig> {
-    (vendor == CpuVendor::Intel).then_some(IntelRaplConfig {
-        pl1_mw: Some(pl1),
-        pl2_mw: Some(pl2),
-    })
-}
-
-fn build_igpu(enabled: bool, level: &str, state: &str, abm: u8) -> Option<IGpuConfig> {
-    enabled.then(|| IGpuConfig {
-        dpm_level: Some(level.to_string()),
-        dpm_state: Some(state.to_string()),
-        panel_power_savings: Some(abm),
-    })
-}
-
-fn build_dgpu(has_dgpu: bool) -> Option<DGpuConfig> {
-    has_dgpu.then(|| DGpuConfig {
-        rtd3_runtime_pm: Some(PciPmControl::Auto),
-        ..DGpuConfig::default()
-    })
+fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>) -> Profile {
+    let is_amd_igpu = hw.igpu.as_ref().and_then(|g| g.driver.as_deref()) == Some("amdgpu");
+    let has_dgpu = hw.dgpu.is_some();
+    Profile {
+        description: Some(spec.description),
+        platform_profile: Some(spec.platform_profile.to_string()),
+        cpu: Some(CpuConfig {
+            governor: Some("powersave".to_string()),
+            epp: Some(spec.epp.to_string()),
+            boost: Some(spec.boost),
+            min_freq_khz: Some(spec.min_freq_khz),
+            max_freq_khz: Some(spec.max_freq_khz),
+        }),
+        ryzenadj: (hw.cpu_vendor == CpuVendor::Amd).then_some(RyzenAdjConfig {
+            stapm_limit_mw: Some(spec.ryzen.0),
+            slow_limit_mw: Some(spec.ryzen.1),
+            fast_limit_mw: Some(spec.ryzen.2),
+            tctl_temp_c: Some(spec.ryzen.3),
+            mode: Some(spec.ryzen.4),
+        }),
+        intel_rapl: (hw.cpu_vendor == CpuVendor::Intel).then_some(IntelRaplConfig {
+            pl1_mw: Some(spec.rapl.0),
+            pl2_mw: Some(spec.rapl.1),
+        }),
+        igpu: is_amd_igpu.then(|| IGpuConfig {
+            dpm_level: Some(spec.igpu.0.to_string()),
+            dpm_state: Some(spec.igpu.1.to_string()),
+            panel_power_savings: Some(spec.igpu.2),
+        }),
+        dgpu: has_dgpu.then(|| DGpuConfig {
+            rtd3_runtime_pm: Some(PciPmControl::Auto),
+            ..DGpuConfig::default()
+        }),
+        system: Some(SystemConfig {
+            pcie_aspm: Some(spec.aspm.to_string()),
+            pci_runtime_pm: Some(spec.pci_pm),
+            pci_pm_exclude_drivers: Some(spec.exclude_drivers),
+            pci_pm_exclude_devices: None,
+            audio_power_save_sec: Some(spec.audio_save_sec),
+            wifi_power_save: None,
+            usb_autosuspend: None,
+        }),
+        display: Some(DisplayConfig {
+            brightness_percent: Some(spec.brightness_pct),
+        }),
+        wm: Some(WmConfig {
+            enabled: Some(true),
+            compositor: Some("auto".to_string()),
+            detach_dgpu_outputs: Some(spec.detach_dgpu),
+            refresh_rate_hz: spec.refresh_hz,
+            output_name: Some(output_name.to_string()),
+            gpu_env: spec.gpu_env.filter(|_| has_dgpu).map(ToString::to_string),
+        }),
+    }
 }
 
 fn default_config_for_hw(hw: &HardwareInfo) -> Config {
-    let mut profiles = BTreeMap::new();
-
     let min_khz = hw.cpu_min_khz.unwrap_or(400_000);
     let max_khz = hw.cpu_max_khz.unwrap_or(4_500_000);
     let ac_min_khz = hw.cpu_lowest_nonlinear_khz.unwrap_or(min_khz).min(max_khz);
     let ultra_max_khz = ((max_khz * 42) / 100).max(1_800_000).min(max_khz);
     let eco_max_khz = ((max_khz * 65) / 100).max(2_600_000).min(max_khz);
 
-    let is_amd_igpu = hw.igpu.as_ref().and_then(|g| g.driver.as_deref()) == Some("amdgpu");
     let has_dgpu = hw.dgpu.is_some();
     let output_name = hw
         .internal_output
@@ -330,8 +364,6 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
     } else {
         (None, None)
     };
-    let bat_gpu_env = has_dgpu.then(|| "igpu".to_string());
-    let ac_gpu_env = has_dgpu.then(|| "auto".to_string());
 
     let mut bat_excl_drivers = Vec::new();
     for (_, drv) in &hw.wifi_devices {
@@ -354,151 +386,93 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
         ac_excl_drivers.push(drv.clone());
     }
 
+    let mut profiles = BTreeMap::new();
     profiles.insert(
         "ultra-eco".to_string(),
-        Profile {
-            description: Some(format!(
-                "Maximum battery life: boost off, {:.2} GHz cap, 10W TDP",
-                ultra_max_khz as f64 / 1e6
-            )),
-            platform_profile: Some("low-power".to_string()),
-            cpu: Some(CpuConfig {
-                governor: Some("powersave".to_string()),
-                epp: Some("power".to_string()),
-                boost: Some(false),
-                min_freq_khz: Some(min_khz),
-                max_freq_khz: Some(ultra_max_khz),
-            }),
-            ryzenadj: build_ryzen(
-                hw.cpu_vendor,
-                10_000,
-                12_000,
-                15_000,
-                70,
-                RyzenAdjMode::PowerSaving,
-            ),
-            intel_rapl: build_rapl(hw.cpu_vendor, 10_000, 15_000),
-            igpu: build_igpu(is_amd_igpu, "low", "battery", 2),
-            dgpu: build_dgpu(has_dgpu),
-            system: Some(SystemConfig {
-                pcie_aspm: Some("powersupersave".to_string()),
-                pci_runtime_pm: Some(PciPmControl::Auto),
-                pci_pm_exclude_drivers: Some(bat_excl_drivers.clone()),
-                pci_pm_exclude_devices: None,
-                audio_power_save_sec: Some(1),
-                wifi_power_save: None,
-                usb_autosuspend: None,
-            }),
-            display: Some(DisplayConfig {
-                brightness_percent: Some(45),
-            }),
-            wm: Some(WmConfig {
-                enabled: Some(true),
-                compositor: Some("auto".to_string()),
-                detach_dgpu_outputs: Some(has_dgpu),
-                refresh_rate_hz: bat_refresh_hz,
-                output_name: Some(output_name.clone()),
-                gpu_env: bat_gpu_env.clone(),
-            }),
-        },
+        build_profile(
+            hw,
+            &output_name,
+            ProfileTemplate {
+                description: format!(
+                    "Maximum battery life: boost off, {:.2} GHz cap, 10W TDP",
+                    ultra_max_khz as f64 / 1e6
+                ),
+                platform_profile: "low-power",
+                epp: "power",
+                boost: false,
+                min_freq_khz: min_khz,
+                max_freq_khz: ultra_max_khz,
+                ryzen: (10_000, 12_000, 15_000, 70, RyzenAdjMode::PowerSaving),
+                rapl: (10_000, 15_000),
+                igpu: ("low", "battery", 2),
+                aspm: "powersupersave",
+                pci_pm: PciPmControl::Auto,
+                exclude_drivers: bat_excl_drivers.clone(),
+                audio_save_sec: 1,
+                brightness_pct: 45,
+                detach_dgpu: has_dgpu,
+                refresh_hz: bat_refresh_hz,
+                gpu_env: Some("igpu"),
+            },
+        ),
     );
-
     profiles.insert(
         "eco-work".to_string(),
-        Profile {
-            description: Some(format!(
-                "Balanced battery (BAT default): boost on, {:.2} GHz cap, 18W TDP",
-                eco_max_khz as f64 / 1e6
-            )),
-            platform_profile: Some("low-power".to_string()),
-            cpu: Some(CpuConfig {
-                governor: Some("powersave".to_string()),
-                epp: Some("balance_power".to_string()),
-                boost: Some(true),
-                min_freq_khz: Some(min_khz),
-                max_freq_khz: Some(eco_max_khz),
-            }),
-            ryzenadj: build_ryzen(
-                hw.cpu_vendor,
-                18_000,
-                22_000,
-                28_000,
-                80,
-                RyzenAdjMode::PowerSaving,
-            ),
-            intel_rapl: build_rapl(hw.cpu_vendor, 18_000, 28_000),
-            igpu: build_igpu(is_amd_igpu, "auto", "battery", 1),
-            dgpu: build_dgpu(has_dgpu),
-            system: Some(SystemConfig {
-                pcie_aspm: Some("powersupersave".to_string()),
-                pci_runtime_pm: Some(PciPmControl::Auto),
-                pci_pm_exclude_drivers: Some(bat_excl_drivers),
-                pci_pm_exclude_devices: None,
-                audio_power_save_sec: Some(1),
-                wifi_power_save: None,
-                usb_autosuspend: None,
-            }),
-            display: Some(DisplayConfig {
-                brightness_percent: Some(65),
-            }),
-            wm: Some(WmConfig {
-                enabled: Some(true),
-                compositor: Some("auto".to_string()),
-                detach_dgpu_outputs: Some(false),
-                refresh_rate_hz: bat_refresh_hz,
-                output_name: Some(output_name.clone()),
-                gpu_env: bat_gpu_env,
-            }),
-        },
+        build_profile(
+            hw,
+            &output_name,
+            ProfileTemplate {
+                description: format!(
+                    "Balanced battery (BAT default): boost on, {:.2} GHz cap, 18W TDP",
+                    eco_max_khz as f64 / 1e6
+                ),
+                platform_profile: "low-power",
+                epp: "balance_power",
+                boost: true,
+                min_freq_khz: min_khz,
+                max_freq_khz: eco_max_khz,
+                ryzen: (18_000, 22_000, 28_000, 80, RyzenAdjMode::PowerSaving),
+                rapl: (18_000, 28_000),
+                igpu: ("auto", "battery", 1),
+                aspm: "powersupersave",
+                pci_pm: PciPmControl::Auto,
+                exclude_drivers: bat_excl_drivers,
+                audio_save_sec: 1,
+                brightness_pct: 65,
+                detach_dgpu: false,
+                refresh_hz: bat_refresh_hz,
+                gpu_env: Some("igpu"),
+            },
+        ),
     );
-
     profiles.insert(
         "ac-performance".to_string(),
-        Profile {
-            description: Some(format!(
-                "Full AC power (AC default): {:.2} GHz boost, full TDP",
-                max_khz as f64 / 1e6
-            )),
-            platform_profile: Some("performance".to_string()),
-            cpu: Some(CpuConfig {
-                governor: Some("powersave".to_string()),
-                epp: Some("balance_performance".to_string()),
-                boost: Some(true),
-                min_freq_khz: Some(ac_min_khz),
-                max_freq_khz: Some(max_khz),
-            }),
-            ryzenadj: build_ryzen(
-                hw.cpu_vendor,
-                54_000,
-                60_000,
-                65_000,
-                95,
-                RyzenAdjMode::MaxPerformance,
-            ),
-            intel_rapl: build_rapl(hw.cpu_vendor, 45_000, 65_000),
-            igpu: build_igpu(is_amd_igpu, "auto", "performance", 0),
-            dgpu: build_dgpu(has_dgpu),
-            system: Some(SystemConfig {
-                pcie_aspm: Some("default".to_string()),
-                pci_runtime_pm: Some(PciPmControl::On),
-                pci_pm_exclude_drivers: Some(ac_excl_drivers),
-                pci_pm_exclude_devices: None,
-                audio_power_save_sec: Some(0),
-                wifi_power_save: None,
-                usb_autosuspend: None,
-            }),
-            display: Some(DisplayConfig {
-                brightness_percent: Some(100),
-            }),
-            wm: Some(WmConfig {
-                enabled: Some(true),
-                compositor: Some("auto".to_string()),
-                detach_dgpu_outputs: Some(false),
-                refresh_rate_hz: ac_refresh_hz,
-                output_name: Some(output_name),
-                gpu_env: ac_gpu_env,
-            }),
-        },
+        build_profile(
+            hw,
+            &output_name,
+            ProfileTemplate {
+                description: format!(
+                    "Full AC power (AC default): {:.2} GHz boost, full TDP",
+                    max_khz as f64 / 1e6
+                ),
+                platform_profile: "performance",
+                epp: "balance_performance",
+                boost: true,
+                min_freq_khz: ac_min_khz,
+                max_freq_khz: max_khz,
+                ryzen: (54_000, 60_000, 65_000, 95, RyzenAdjMode::MaxPerformance),
+                rapl: (45_000, 65_000),
+                igpu: ("auto", "performance", 0),
+                aspm: "default",
+                pci_pm: PciPmControl::On,
+                exclude_drivers: ac_excl_drivers,
+                audio_save_sec: 0,
+                brightness_pct: 100,
+                detach_dgpu: false,
+                refresh_hz: ac_refresh_hz,
+                gpu_env: Some("auto"),
+            },
+        ),
     );
 
     let triggers = vec![
@@ -1029,32 +1003,32 @@ impl Merge for Profile {
     }
 }
 
+macro_rules! overlay_fields {
+    ($dst:expr, $src:expr => $($field:ident),+ $(,)?) => {
+        $(overlay_val(&mut $dst.$field, $src.$field);)+
+    };
+}
+
 fn merge_config(base: &mut Config, overlay: PartialConfig) {
     if let Some(auto) = overlay.auto {
-        overlay_val(&mut base.auto.ac_profile, auto.ac_profile);
-        overlay_val(&mut base.auto.bat_profile, auto.bat_profile);
+        overlay_fields!(base.auto, auto => ac_profile, bat_profile);
     }
     if let Some(notif) = overlay.notifications {
-        overlay_val(&mut base.notifications.enabled, notif.enabled);
+        overlay_fields!(base.notifications, notif => enabled);
     }
     if let Some(wd) = overlay.workload_detection {
-        overlay_val(&mut base.workload_detection.enabled, wd.enabled);
-        overlay_val(&mut base.workload_detection.profile, wd.profile);
-        overlay_val(&mut base.workload_detection.cooldown_secs, wd.cooldown_secs);
-        overlay_val(&mut base.workload_detection.on_battery, wd.on_battery);
-        overlay_val(
-            &mut base.workload_detection.detect_proton_wine,
-            wd.detect_proton_wine,
+        overlay_fields!(
+            base.workload_detection,
+            wd =>
+                enabled,
+                profile,
+                cooldown_secs,
+                on_battery,
+                detect_proton_wine,
+                detect_dgpu_busy,
+                dgpu_busy_threshold_pct,
+                processes
         );
-        overlay_val(
-            &mut base.workload_detection.detect_dgpu_busy,
-            wd.detect_dgpu_busy,
-        );
-        overlay_val(
-            &mut base.workload_detection.dgpu_busy_threshold_pct,
-            wd.dgpu_busy_threshold_pct,
-        );
-        overlay_val(&mut base.workload_detection.processes, wd.processes);
     }
     for (name, user_profile) in overlay.profiles {
         match base.profiles.get_mut(&name) {
