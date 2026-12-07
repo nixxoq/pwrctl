@@ -1,0 +1,23 @@
+[package]
+name = "pwrctl"
+version = "0.1.0"
+edition = "2024"
+description = "Universal Linux laptop power profile manager"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+unstable_features = "deny"
+
+[lints.clippy]
+ref_option = "deny"
+unwrap_used = "deny"
+wildcard_imports = "deny"
+needless_for_each = "deny"
+undocumented_unsafe_blocks = "deny"
+derive_partial_eq_without_eq = "allow"
+missing_const_for_fn = "allow"
