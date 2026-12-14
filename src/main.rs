@@ -3,6 +3,7 @@ mod cli;
 mod config;
 mod doctor;
 mod error;
+mod fan;
 mod hardware;
 mod prompt;
 mod sysfs;
@@ -20,10 +21,11 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::apply::{ApplyContext, ApplySource, AutoDecision, ForceMode, NotifyMode};
-use crate::cli::{Cli, CommandKind};
+use crate::cli::{Cli, CommandKind, FanCommand, FanToggle, TurboAction};
 use crate::config::{DEFAULT_CONFIG_PATH, RefreshRateSelection, TriggerPower};
 use crate::doctor::CheckLevel;
 use crate::error::PwrctlError;
+use crate::fan::{ApplyPolicy, DEFAULT_CUSTOM_CURVE, FanMode};
 use crate::hardware::HardwareInfo;
 use crate::prompt::SelectOption;
 use crate::sysfs::{ApplyMode, KnobOutcome, KnobReport};
@@ -308,9 +310,175 @@ fn run() -> Result<(), PwrctlError> {
                 target.display()
             );
         }
+        CommandKind::Turbo { action, json } => {
+            handle_turbo(*action, *json, &hw)?;
+        }
+        CommandKind::Fan { command } => {
+            handle_fan(command, &hw)?;
+        }
     }
 
     Ok(())
+}
+
+fn handle_turbo(action: TurboAction, as_json: bool, hw: &HardwareInfo) -> Result<(), PwrctlError> {
+    if action != TurboAction::Status {
+        if !is_effective_root() {
+            return reexec_with_sudo();
+        }
+        let target = match action {
+            TurboAction::On => true,
+            TurboAction::Off => false,
+            TurboAction::Toggle => !fan::read_turbo_enabled(hw).unwrap_or(false),
+            TurboAction::Status => unreachable!(),
+        };
+        fan::set_turbo_enabled(hw, target)?;
+    }
+
+    let status = fan::turbo_status(hw);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        let state = match status.turbo_enabled {
+            Some(true) => "ON",
+            Some(false) => "OFF",
+            None => "N/A",
+        };
+        println!("Turbo Boost: {state}");
+    }
+    Ok(())
+}
+
+fn print_fan_status(status: &fan::FanStatus, as_json: bool) {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(status).unwrap_or_else(|_| "{}".to_string())
+        );
+        return;
+    }
+    let tb = match status.turbo_enabled {
+        Some(true) => "ON",
+        Some(false) => "OFF",
+        None => "N/A",
+    };
+    let fn_state = if status.fan_enabled { "ON" } else { "OFF" };
+    let temp = status
+        .cpu_temp_c
+        .map_or_else(|| "N/A".to_string(), |t| format!("{t:.1} C"));
+    let rpm = status
+        .fan_rpm
+        .map_or_else(|| "N/A".to_string(), |r| format!("{r} RPM"));
+    println!(
+        "Turbo: {tb} | Fan: {fn_state} | Mode: {} ({}) | Temp: {temp} | {rpm} | Target: {}% [{} · {}]",
+        status.mode,
+        status.effective_preset,
+        status.target_speed_pct,
+        status.backend,
+        status.applied_tier,
+    );
+}
+
+fn run_sudo_fan_tick(force: bool, as_json: bool) -> bool {
+    if !Path::new(INSTALLED_BIN_PATH).exists() {
+        return false;
+    }
+    let mut cmd = Command::new("sudo");
+    cmd.args(["-n", INSTALLED_BIN_PATH, "fan", "tick"]);
+    if force {
+        cmd.arg("--force");
+    }
+    if as_json {
+        cmd.arg("--json");
+    }
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+fn handle_fan(command: &FanCommand, hw: &HardwareInfo) -> Result<(), PwrctlError> {
+    match command {
+        FanCommand::Status { json } => {
+            let needs_sudo = !is_effective_root() && !can_sudo_pwrctl();
+            let status = fan::read_fan_status(hw, needs_sudo);
+            print_fan_status(&status, *json);
+        }
+        FanCommand::Tick { force, json } => {
+            if !is_effective_root() {
+                if run_sudo_fan_tick(*force, *json) {
+                    return Ok(());
+                }
+                let status = fan::read_fan_status(hw, true);
+                print_fan_status(&status, *json);
+                return Ok(());
+            }
+            let policy = if *force {
+                ApplyPolicy::ExplicitChange
+            } else {
+                ApplyPolicy::BackgroundTick
+            };
+            let status = fan::apply_fan_tick(hw, policy);
+            print_fan_status(&status, *json);
+        }
+        FanCommand::Mode { mode, json } => {
+            let mut cfg = fan::load_fan_config();
+            cfg.mode = FanMode::from(*mode);
+            fan::save_fan_config(&cfg)?;
+            apply_fan_after_config_save(hw, *json)?;
+        }
+        FanCommand::Set { state, json } => {
+            let mut cfg = fan::load_fan_config();
+            cfg.fan_enabled = match state {
+                FanToggle::On => true,
+                FanToggle::Off => false,
+                FanToggle::Toggle => !cfg.fan_enabled,
+            };
+            fan::save_fan_config(&cfg)?;
+            apply_fan_after_config_save(hw, *json)?;
+        }
+        FanCommand::CurvePoint {
+            index,
+            temp,
+            speed,
+            json,
+        } => {
+            let mut cfg = fan::load_fan_config();
+            fan::update_curve_point(&mut cfg, *index, *temp, *speed)?;
+            fan::save_fan_config(&cfg)?;
+            apply_fan_after_config_save(hw, *json)?;
+        }
+        FanCommand::CurveReset { json } => {
+            let mut cfg = fan::load_fan_config();
+            cfg.custom_curve = DEFAULT_CUSTOM_CURVE;
+            fan::save_fan_config(&cfg)?;
+            apply_fan_after_config_save(hw, *json)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_fan_after_config_save(hw: &HardwareInfo, as_json: bool) -> Result<(), PwrctlError> {
+    if is_effective_root() {
+        let status = fan::apply_fan_tick(hw, ApplyPolicy::ExplicitChange);
+        print_fan_status(&status, as_json);
+        return Ok(());
+    }
+    if run_sudo_fan_tick(true, as_json) {
+        return Ok(());
+    }
+    Err(PwrctlError::PrivilegeRequired(
+        "passwordless sudo failed; run 'sudo ./install.sh' or 'sudo pwrctl fan ...'".to_string(),
+    ))
+}
+
+fn can_sudo_pwrctl() -> bool {
+    Command::new("sudo")
+        .args(["-n", "-l", INSTALLED_BIN_PATH])
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn format_hw_info_human(hw: &HardwareInfo) -> String {

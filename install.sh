@@ -75,7 +75,7 @@ if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" && -n "$TARGET_HOME" ]]; the
     if command -v noctalia >/dev/null 2>&1; then
         NOCTALIA_DIR="${TARGET_HOME}/.local/share/noctalia/plugins/pwrctl"
         mkdir -p "$NOCTALIA_DIR"
-        cp -f "${SCRIPT_DIR}/noctalia-plugin/"* "$NOCTALIA_DIR/"
+        cp -a "${SCRIPT_DIR}/noctalia-plugin/." "$NOCTALIA_DIR/"
         chown -R "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.local/share/noctalia/plugins/pwrctl"
     fi
 fi

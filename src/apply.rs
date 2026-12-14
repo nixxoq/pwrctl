@@ -60,7 +60,7 @@ pub fn read_runtime_state() -> Option<RuntimeState> {
     toml::from_str(&raw).ok()
 }
 
-fn is_ac_online(hw: &HardwareInfo) -> Result<bool, PwrctlError> {
+pub fn is_ac_online(hw: &HardwareInfo) -> Result<bool, PwrctlError> {
     let Some(ac_dir) = &hw.ac_supply_path else {
         return Ok(true);
     };
@@ -113,11 +113,7 @@ pub fn read_trigger_context(hw: &HardwareInfo) -> Result<TriggerContext, PwrctlE
         .as_ref()
         .and_then(|b| sysfs::read_u64(&b.join("capacity")))
         .and_then(|v| u8::try_from(v).ok());
-    let cpu_temp_c = hw
-        .cpu_temp_hwmon
-        .as_ref()
-        .and_then(|d| sysfs::read_i64(&d.join("temp1_input")))
-        .and_then(|mc| u32::try_from((mc / 1000).max(0)).ok());
+    let cpu_temp_c = hw.read_cpu_temp_c().map(|c| c.max(0.0).floor() as u32);
     Ok(TriggerContext {
         ac_online,
         battery_capacity_pct,
@@ -690,12 +686,20 @@ fn apply_cpu_freq_bounds(
 
 fn write_cpu_knob(cpu_dirs: &[PathBuf], file: &str, value: &str, mode: ApplyMode) -> KnobReport {
     let mut warn_count = 0usize;
+    let mut skipped_count = 0usize;
     for dir in cpu_dirs {
-        if sysfs::write_sysfs(&dir.join(file), value.to_string(), mode).outcome
-            == KnobOutcome::Warning
-        {
-            warn_count += 1;
+        match sysfs::write_sysfs(&dir.join(file), value.to_string(), mode).outcome {
+            KnobOutcome::Warning => warn_count += 1,
+            KnobOutcome::Skipped => skipped_count += 1,
+            KnobOutcome::Applied | KnobOutcome::DryRun => {}
         }
+    }
+    if skipped_count == cpu_dirs.len() {
+        return KnobReport::skipped(
+            format!("cpu*/{file}"),
+            value.to_string(),
+            "sysfs knob not exposed by active cpufreq driver",
+        );
     }
     aggregate_cpu_report(format!("cpu*/{file}"), value.to_string(), warn_count, mode)
 }

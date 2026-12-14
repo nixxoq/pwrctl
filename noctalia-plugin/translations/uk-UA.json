@@ -1,0 +1,95 @@
+{
+  "settings": {
+    "show_label": {
+      "label": "Показувати текст на панелі",
+      "description": "Відображати вати або профіль поруч із піктограмою на панелі Noctalia"
+    }
+  },
+  "common": {
+    "on": "УВІМК",
+    "off": "ВИМК",
+    "enable": "Увімк",
+    "disable": "Вимк",
+    "active": "Активний",
+    "apply": "Застосувати",
+    "na": "Н/Д",
+    "ac": "Від мережі",
+    "battery": "Батарея"
+  },
+  "tabs": {
+    "power": "Живлення",
+    "fan": "Кулер і Turbo"
+  },
+  "modes": {
+    "auto": "Авто",
+    "silent": "Тихий",
+    "normal": "Звичайний",
+    "performance": "Продуктивність",
+    "performance_short": "Продукт.",
+    "custom": "Власний"
+  },
+  "widget": {
+    "loading": "pwrctl: завантаження телеметрії...",
+    "tooltip_profile": "Профіль",
+    "tooltip_power": "Живлення",
+    "tooltip_battery": "Батарея",
+    "tooltip_apu_pkg": "APU Pkg",
+    "tooltip_cpu_pkg": "CPU Pkg",
+    "tooltip_temp": "Температура CPU",
+    "tooltip_turbo": "Turbo Boost",
+    "tooltip_fan": "Кулер",
+    "tooltip_mode_auto": "Авто ({preset})",
+    "tooltip_rpm": "Оберти",
+    "tooltip_workload": "Навантаження"
+  },
+  "panel": {
+    "title": "Power Control",
+    "applying": "Застосування змін...",
+    "waiting": "Очікування телеметрії pwrctl...",
+    "refresh_tooltip": "Оновити телеметрію (r)",
+    "apu_package": "Пакет APU",
+    "cpu_package": "Пакет CPU",
+    "battery_draw": "Споживання батареї",
+    "bat_remaining": "~{hours}г залишилось",
+    "cpu_thermal": "Температура CPU",
+    "dgpu_sleeping": "D3cold · 0.00 W (сон)",
+    "dgpu_idling": "простій → D3cold",
+    "platform_aspm": "Платформа / ASPM",
+    "active_workload": "Активне навантаження",
+    "profile_files": "Файли профілів",
+    "no_profiles": "У цьому файлі немає профілів",
+    "freeze_dgpu": "Приспати dGPU",
+    "err_format": "{label} (код {code}){detail}"
+  },
+  "fan": {
+    "sudo_hint": "Для керування без пароля виконайте: sudo ./install.sh",
+    "cpu_temp": "Температура CPU",
+    "target_pct": "ціль {pct}%",
+    "turbo_title": "Turbo Boost",
+    "turbo_on_desc": "Увімкнено (максимальний буст)",
+    "turbo_off_desc": "Вимкнено (лише базова частота)",
+    "turbo_on_ghz": "Увімкнено (до {ghz} ГГц)",
+    "turbo_off_ghz": "Вимкнено (база до {ghz} ГГц)",
+    "fan_on_title": "Оберти кулера: УВІМК",
+    "fan_off_title": "Оберти кулера: ВИМК",
+    "safety_hint": "Захист від перегріву (≥88°C): кулер примусово на 100%!",
+    "off_pwm_hint": "Кулер зупинено (0% через {backend} · захист 88°C)",
+    "off_bios_hint": "Мін. оберти BIOS (для 0 RPM потрібен nbfc · захист 88°C)",
+    "on_pwm_hint": "Активна крива обертів ({backend} 0–100% PWM)",
+    "on_tier_hint": "Активна крива · профіль {tier} ({backend})",
+    "presets_title": "Пресети обертів",
+    "auto_title": "Автовибір пресета",
+    "auto_active_desc": "Зараз обрано авто: {preset}",
+    "auto_idle_desc": "Підбирає пресет за температурою, навантаженням і живленням",
+    "custom_active_btn": "Власна крива (активна)",
+    "custom_use_btn": "Використати власну криву",
+    "custom_section_title": "Власні оберти за температурою",
+    "reset_curve_btn": "Скинути криву",
+    "action_fan": "Кулер",
+    "action_auto": "Автовибір",
+    "action_preset": "Пресет {name}",
+    "action_custom": "Власний",
+    "action_point": "Точка {index}",
+    "action_reset": "Скидання кривої"
+  }
+}

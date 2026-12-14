@@ -1,17 +1,20 @@
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::Command;
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{fs, thread};
 
 use serde::Serialize;
 
 use crate::hardware::{BoostKnob, HardwareInfo};
 use crate::{apply, sysfs};
 
+const RAPL_CACHE_PATH: &str = "/tmp/pwrctl-rapl.state";
+
 #[derive(Debug, Clone)]
 pub struct TelemetrySnapshot {
     machine_name: String,
+    cpu_vendor: &'static str,
     has_dgpu: bool,
     dgpu_name: Option<String>,
     igpu_name: Option<String>,
@@ -83,17 +86,14 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
     let cpu_max_khz = sysfs::read_u64(&cpu0.join("scaling_max_freq"));
     let cpu_avg_cur_mhz = read_avg_cpu_mhz();
 
-    let cpu_temp_c = hw
-        .cpu_temp_hwmon
-        .as_ref()
-        .and_then(|d| sysfs::read_i64(&d.join("temp1_input")))
-        .map(|mc| mc as f64 / 1000.0);
+    let cpu_temp_c = hw.read_cpu_temp_c();
 
     let apu_power_w = hw
         .apu_power_hwmon
         .as_ref()
         .and_then(|d| sysfs::read_u64(&d.join("power1_average")))
-        .map(|uw| uw as f64 / 1_000_000.0);
+        .map(|uw| uw as f64 / 1_000_000.0)
+        .or_else(|| hw.intel_rapl_dir.and_then(read_intel_rapl_power_w));
     let igpu_temp_c = hw
         .apu_power_hwmon
         .as_ref()
@@ -144,6 +144,7 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
 
     TelemetrySnapshot {
         machine_name: hw.machine_name.clone(),
+        cpu_vendor: hw.cpu_vendor.as_str(),
         has_dgpu: hw.dgpu.is_some(),
         dgpu_name: hw.dgpu.as_ref().map(|d| d.gpu.display_name.clone()),
         igpu_name: hw.igpu.as_ref().map(|g| g.display_name.clone()),
@@ -176,6 +177,69 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
         pcie_aspm,
         audio_power_save,
     }
+}
+
+fn compute_rapl_watts(
+    prev_energy_uj: u64,
+    curr_energy_uj: u64,
+    max_range_uj: Option<u64>,
+    elapsed_ns: u128,
+) -> Option<f64> {
+    if elapsed_ns == 0 {
+        return None;
+    }
+    let delta_uj = if curr_energy_uj >= prev_energy_uj {
+        curr_energy_uj - prev_energy_uj
+    } else if let Some(max_range) = max_range_uj
+        && max_range > prev_energy_uj
+    {
+        (max_range - prev_energy_uj) + curr_energy_uj
+    } else {
+        return None;
+    };
+    let watts = (delta_uj as f64 * 1_000.0) / elapsed_ns as f64;
+    if watts.is_finite() && (0.0..=250.0).contains(&watts) {
+        Some(watts)
+    } else {
+        None
+    }
+}
+
+fn now_epoch_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn read_intel_rapl_power_w(rapl_dir: &Path) -> Option<f64> {
+    let energy_path = rapl_dir.join("energy_uj");
+    let curr_energy = sysfs::read_u64(&energy_path)?;
+    let max_range = sysfs::read_u64(&rapl_dir.join("max_energy_range_uj"));
+    let now_ns = now_epoch_ns();
+
+    let prev = fs::read_to_string(RAPL_CACHE_PATH).ok().and_then(|raw| {
+        let mut parts = raw.split_whitespace();
+        let ts = parts.next()?.parse::<u128>().ok()?;
+        let energy = parts.next()?.parse::<u64>().ok()?;
+        Some((ts, energy))
+    });
+
+    let _ = fs::write(RAPL_CACHE_PATH, format!("{now_ns} {curr_energy}\n"));
+
+    if let Some((prev_ts, prev_energy)) = prev
+        && let Some(elapsed_ns) = now_ns.checked_sub(prev_ts)
+        && (50_000_000..=15_000_000_000).contains(&elapsed_ns)
+        && let Some(w) = compute_rapl_watts(prev_energy, curr_energy, max_range, elapsed_ns)
+    {
+        return Some(w);
+    }
+
+    thread::sleep(Duration::from_millis(50));
+    let next_energy = sysfs::read_u64(&energy_path)?;
+    let next_ns = now_epoch_ns();
+    let _ = fs::write(RAPL_CACHE_PATH, format!("{next_ns} {next_energy}\n"));
+    let elapsed_ns = next_ns.checked_sub(now_ns)?;
+    compute_rapl_watts(curr_energy, next_energy, max_range, elapsed_ns)
 }
 
 fn read_battery_power_uw(bat_dir: &Path) -> Option<u64> {
@@ -376,6 +440,7 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
 #[derive(Serialize)]
 struct SnapshotJson<'a> {
     machine_name: &'a str,
+    cpu_vendor: &'a str,
     has_dgpu: bool,
     dgpu_name: Option<&'a str>,
     igpu_name: Option<&'a str>,
@@ -409,6 +474,7 @@ fn round2(val: Option<f64>) -> Option<f64> {
 pub fn format_snapshot_json(snap: &TelemetrySnapshot) -> String {
     let payload = SnapshotJson {
         machine_name: &snap.machine_name,
+        cpu_vendor: snap.cpu_vendor,
         has_dgpu: snap.has_dgpu,
         dgpu_name: snap.dgpu_name.as_deref(),
         igpu_name: snap.igpu_name.as_deref(),
@@ -471,5 +537,14 @@ mod tests {
         let (power, pstate) = parse_nvidia_smi_csv("1.62, P8");
         assert_eq!(power, Some(1.62));
         assert_eq!(pstate.as_deref(), Some("P8"));
+    }
+
+    #[test]
+    fn compute_rapl_watts_handles_normal_and_wraparound() {
+        let normal = compute_rapl_watts(1_000_000, 16_000_000, Some(100_000_000), 1_000_000_000);
+        assert_eq!(normal, Some(15.0));
+
+        let wrapped = compute_rapl_watts(95_000_000, 5_000_000, Some(100_000_000), 1_000_000_000);
+        assert_eq!(wrapped, Some(10.0));
     }
 }

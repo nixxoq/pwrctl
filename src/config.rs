@@ -268,7 +268,7 @@ pub fn default_config() -> Config {
 
 struct ProfileTemplate<'a> {
     description: String,
-    platform_profile: &'a str,
+    platform_profile: Option<&'a str>,
     epp: &'a str,
     boost: bool,
     min_freq_khz: u64,
@@ -291,7 +291,7 @@ fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>
     let has_dgpu = hw.dgpu.is_some();
     Profile {
         description: Some(spec.description),
-        platform_profile: Some(spec.platform_profile.to_string()),
+        platform_profile: spec.platform_profile.map(ToString::to_string),
         cpu: Some(CpuConfig {
             governor: Some("powersave".to_string()),
             epp: Some(spec.epp.to_string()),
@@ -342,12 +342,33 @@ fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>
     }
 }
 
+fn pick_platform_profile<'a>(choices: &[String], preferred: &[&'a str]) -> Option<&'a str> {
+    if choices.is_empty() {
+        return preferred.first().copied();
+    }
+    preferred
+        .iter()
+        .copied()
+        .find(|cand| choices.iter().any(|c| c == cand))
+}
+
 fn default_config_for_hw(hw: &HardwareInfo) -> Config {
     let min_khz = hw.cpu_min_khz.unwrap_or(400_000);
     let max_khz = hw.cpu_max_khz.unwrap_or(4_500_000);
     let ac_min_khz = hw.cpu_lowest_nonlinear_khz.unwrap_or(min_khz).min(max_khz);
     let ultra_max_khz = ((max_khz * 42) / 100).max(1_800_000).min(max_khz);
     let eco_max_khz = ((max_khz * 65) / 100).max(2_600_000).min(max_khz);
+
+    let low_power_plat = pick_platform_profile(
+        &hw.platform_profile_choices,
+        &["low-power", "quiet", "balanced"],
+    );
+    let balanced_plat = pick_platform_profile(
+        &hw.platform_profile_choices,
+        &["low-power", "quiet", "balanced"],
+    );
+    let perf_plat =
+        pick_platform_profile(&hw.platform_profile_choices, &["performance", "balanced"]);
 
     let has_dgpu = hw.dgpu.is_some();
     let output_name = hw
@@ -392,7 +413,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
                     "Maximum battery life: boost off, {:.2} GHz cap, 10W TDP",
                     ultra_max_khz as f64 / 1e6
                 ),
-                platform_profile: "low-power",
+                platform_profile: low_power_plat,
                 epp: "power",
                 boost: false,
                 min_freq_khz: min_khz,
@@ -421,7 +442,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
                     "Balanced battery (BAT default): boost on, {:.2} GHz cap, 18W TDP",
                     eco_max_khz as f64 / 1e6
                 ),
-                platform_profile: "low-power",
+                platform_profile: balanced_plat,
                 epp: "balance_power",
                 boost: true,
                 min_freq_khz: min_khz,
@@ -450,7 +471,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
                     "Full AC power (AC default): {:.2} GHz boost, full TDP",
                     max_khz as f64 / 1e6
                 ),
-                platform_profile: "performance",
+                platform_profile: perf_plat,
                 epp: "balance_performance",
                 boost: true,
                 min_freq_khz: ac_min_khz,
@@ -1335,9 +1356,15 @@ mod tests {
             cpu_model: "AMD Ryzen 9 8945HS".to_string(),
             cpu_min_khz: Some(402_786),
             cpu_max_khz: Some(5_263_061),
+            cpu_base_khz: None,
             cpu_lowest_nonlinear_khz: Some(1_100_947),
             boost_knob: None,
             intel_rapl_dir: None,
+            platform_profile_choices: vec![
+                "low-power".to_string(),
+                "balanced".to_string(),
+                "performance".to_string(),
+            ],
             ac_supply_path: None,
             battery_supply_path: None,
             igpu: Some(GpuDevice {
@@ -1366,9 +1393,11 @@ mod tests {
             wifi_devices: vec![("0000:04:00.0".to_string(), "mt7921e".to_string())],
             internal_output: Some("eDP-1".to_string()),
             internal_refresh_rates: vec![60, 144],
-            cpu_temp_hwmon: None,
+            cpu_temp_source: None,
             apu_power_hwmon: None,
             fan_hwmon: None,
+            fan_pwm_path: None,
+            fan_pwm_enable_path: None,
             backlight_dir: None,
         }
     }
@@ -1380,9 +1409,15 @@ mod tests {
             cpu_model: "Intel Core Ultra 7".to_string(),
             cpu_min_khz: Some(400_000),
             cpu_max_khz: Some(4_800_000),
+            cpu_base_khz: Some(3_000_000),
             cpu_lowest_nonlinear_khz: Some(800_000),
             boost_knob: None,
             intel_rapl_dir: Some(Path::new("/sys/class/powercap/intel-rapl:0")),
+            platform_profile_choices: vec![
+                "quiet".to_string(),
+                "balanced".to_string(),
+                "performance".to_string(),
+            ],
             ac_supply_path: None,
             battery_supply_path: None,
             igpu: Some(GpuDevice {
@@ -1398,9 +1433,11 @@ mod tests {
             wifi_devices: vec![("0000:00:14.3".to_string(), "iwlwifi".to_string())],
             internal_output: Some("eDP-1".to_string()),
             internal_refresh_rates: vec![60],
-            cpu_temp_hwmon: None,
+            cpu_temp_source: None,
             apu_power_hwmon: None,
             fan_hwmon: None,
+            fan_pwm_path: None,
+            fan_pwm_enable_path: None,
             backlight_dir: None,
         }
     }
@@ -1414,6 +1451,11 @@ mod tests {
             merge_config(&mut cfg, parsed);
             assert!(validate_config(&cfg).is_ok());
         }
+        let intel_cfg = default_config_for_hw(&fixture_intel_igpu_hw());
+        assert_eq!(
+            intel_cfg.profiles["ultra-eco"].platform_profile.as_deref(),
+            Some("quiet")
+        );
     }
 
     #[test]

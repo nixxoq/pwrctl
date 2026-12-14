@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::DEFAULT_CONFIG_PATH;
+use crate::fan::FanMode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -87,5 +88,102 @@ pub enum CommandKind {
         /// Skip interactive prompts and automatically use detected min/max display refresh rates.
         #[arg(long, short = 'y', alias = "yes")]
         auto_refresh: bool,
+    },
+    /// Toggle or query CPU Turbo Boost (intel_pstate/no_turbo or cpufreq/boost).
+    Turbo {
+        /// Action to perform (defaults to toggle).
+        #[arg(value_enum, default_value_t = TurboAction::Toggle)]
+        action: TurboAction,
+        /// Output turbo status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Control CPU fan curves, presets, and safety limits.
+    Fan {
+        #[command(subcommand)]
+        command: FanCommand,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
+pub enum TurboAction {
+    On,
+    Off,
+    Toggle,
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
+pub enum FanToggle {
+    On,
+    Off,
+    Toggle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
+pub enum FanModeArg {
+    Auto,
+    Silent,
+    Normal,
+    Performance,
+    Custom,
+}
+
+impl From<FanModeArg> for FanMode {
+    fn from(arg: FanModeArg) -> Self {
+        match arg {
+            FanModeArg::Auto => FanMode::Auto,
+            FanModeArg::Silent => FanMode::Silent,
+            FanModeArg::Normal => FanMode::Normal,
+            FanModeArg::Performance => FanMode::Performance,
+            FanModeArg::Custom => FanMode::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FanCommand {
+    /// Show current fan curve state without writing hardware controls.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply fan curve for current temperature and load.
+    Tick {
+        /// Force hardware write even if target tier did not change.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Select fan mode preset (auto, silent, normal, performance, custom).
+    Mode {
+        #[arg(value_enum)]
+        mode: FanModeArg,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable, disable, or toggle fan cooling (with 88 C safety override).
+    Set {
+        #[arg(value_enum, default_value_t = FanToggle::Toggle)]
+        state: FanToggle,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a point (0..4) in the custom temperature-to-speed curve.
+    CurvePoint {
+        /// Point index (0..4).
+        index: usize,
+        /// Temperature in Celsius (25..95).
+        temp: u8,
+        /// Target fan speed percentage (0..100).
+        speed: u8,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset the custom fan curve to defaults.
+    CurveReset {
+        #[arg(long)]
+        json: bool,
     },
 }

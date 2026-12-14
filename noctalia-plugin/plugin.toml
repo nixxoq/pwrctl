@@ -1,12 +1,12 @@
 id = "local/pwrctl"
 name = "Power Control"
-version = "1.3.0"
+version = "1.4.0"
 plugin_api = 43
 author = "local"
 license = "MIT"
 icon = "bolt"
-description = "Universal Linux laptop power profile switcher, live wattage & thermal telemetry via pwrctl"
-tags = ["bar", "panel", "service", "power", "system", "laptop"]
+description = "Universal Linux laptop power profile switcher, Turbo Boost, fan curves, and live telemetry via pwrctl"
+tags = ["bar", "panel", "service", "power", "fan", "thermal", "system", "laptop"]
 dependencies = ["pwrctl"]
 
 [[service]]
@@ -17,14 +17,21 @@ entry = "service.luau"
 id = "bar"
 entry = "widget.luau"
 
+  [[widget.setting]]
+  key = "show_label"
+  type = "bool"
+  label_key = "settings.show_label.label"
+  description_key = "settings.show_label.description"
+  default = true
+
 [[panel]]
 id = "panel"
 entry = "panel.luau"
-width = 400
+width = 420
 height = "content"
-max_height = 640
+max_height = 720
 placement = "attached"
 position = "auto"
 open_near_click = true
 dismiss_on_outside_click = true
-capture_keys = ["r"]
+capture_keys = ["r", "1", "2"]

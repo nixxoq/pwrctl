@@ -77,15 +77,33 @@ impl DGpuDevice {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum CpuTempSource {
+    Hwmon(PathBuf),
+    ThermalZone(&'static Path),
+}
+
+impl CpuTempSource {
+    pub fn read_celsius(&self) -> Option<f64> {
+        let raw_mc = match self {
+            CpuTempSource::Hwmon(dir) => sysfs::read_i64(&dir.join("temp1_input")),
+            CpuTempSource::ThermalZone(path) => sysfs::read_i64(path),
+        }?;
+        Some(raw_mc as f64 / 1000.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HardwareInfo {
     pub machine_name: String,
     pub cpu_vendor: CpuVendor,
     pub cpu_model: String,
     pub cpu_min_khz: Option<u64>,
     pub cpu_max_khz: Option<u64>,
+    pub cpu_base_khz: Option<u64>,
     pub cpu_lowest_nonlinear_khz: Option<u64>,
     pub boost_knob: Option<BoostKnob>,
     pub intel_rapl_dir: Option<&'static Path>,
+    pub platform_profile_choices: Vec<String>,
     pub ac_supply_path: Option<PathBuf>,
     pub battery_supply_path: Option<PathBuf>,
     pub igpu: Option<GpuDevice>,
@@ -93,9 +111,11 @@ pub struct HardwareInfo {
     pub wifi_devices: Vec<(String, String)>,
     pub internal_output: Option<String>,
     pub internal_refresh_rates: Vec<u32>,
-    pub cpu_temp_hwmon: Option<PathBuf>,
+    pub cpu_temp_source: Option<CpuTempSource>,
     pub apu_power_hwmon: Option<PathBuf>,
     pub fan_hwmon: Option<PathBuf>,
+    pub fan_pwm_path: Option<PathBuf>,
+    pub fan_pwm_enable_path: Option<PathBuf>,
     pub backlight_dir: Option<PathBuf>,
 }
 
@@ -108,25 +128,36 @@ impl HardwareInfo {
         self.internal_refresh_rates.last().copied()
     }
 
+    pub fn read_cpu_temp_c(&self) -> Option<f64> {
+        self.cpu_temp_source
+            .as_ref()
+            .and_then(CpuTempSource::read_celsius)
+    }
+
     pub fn detect() -> Self {
         let machine_name = detect_machine_name();
         let (cpu_vendor, cpu_model) = detect_cpu_identity();
         let cpu0 = Path::new("/sys/devices/system/cpu/cpu0/cpufreq");
         let cpu_min_khz = sysfs::read_u64(&cpu0.join("cpuinfo_min_freq"));
         let cpu_max_khz = sysfs::read_u64(&cpu0.join("cpuinfo_max_freq"));
+        let cpu_base_khz = sysfs::read_u64(&cpu0.join("base_frequency"));
         let cpu_lowest_nonlinear_khz =
             sysfs::read_u64(&cpu0.join("amd_pstate_lowest_nonlinear_freq"));
 
         let boost_knob = detect_boost_knob();
         let intel_rapl_dir = detect_intel_rapl();
+        let platform_profile_choices = sysfs::read_platform_profile_choices();
         let (ac_supply_path, battery_supply_path) = detect_power_supplies();
         let (igpu, dgpu) = detect_gpus();
         let wifi_devices = detect_wifi_devices();
         let internal_output = detect_internal_output();
         let internal_refresh_rates = detect_internal_refresh_rates(internal_output.as_deref());
-        let cpu_temp_hwmon = detect_cpu_temp_hwmon();
+        let cpu_temp_source = detect_cpu_temp_source();
         let apu_power_hwmon = detect_apu_power_hwmon();
         let fan_hwmon = detect_fan_hwmon();
+        let (fan_pwm_path, fan_pwm_enable_path) = fan_hwmon
+            .as_deref()
+            .map_or((None, None), sysfs::find_hwmon_pwm_paths);
         let backlight_dir = sysfs::find_backlight_dir();
 
         Self {
@@ -135,9 +166,11 @@ impl HardwareInfo {
             cpu_model,
             cpu_min_khz,
             cpu_max_khz,
+            cpu_base_khz,
             cpu_lowest_nonlinear_khz,
             boost_knob,
             intel_rapl_dir,
+            platform_profile_choices,
             ac_supply_path,
             battery_supply_path,
             igpu,
@@ -145,9 +178,11 @@ impl HardwareInfo {
             wifi_devices,
             internal_output,
             internal_refresh_rates,
-            cpu_temp_hwmon,
+            cpu_temp_source,
             apu_power_hwmon,
             fan_hwmon,
+            fan_pwm_path,
+            fan_pwm_enable_path,
             backlight_dir,
         }
     }
@@ -637,15 +672,16 @@ fn parse_wlr_randr_rates(stdout: &str, output_name: &str) -> Vec<u32> {
     rates.into_iter().collect()
 }
 
-fn detect_cpu_temp_hwmon() -> Option<PathBuf> {
+fn detect_cpu_temp_source() -> Option<CpuTempSource> {
     for candidate in ["k10temp", "coretemp", "zenpower", "acpitz"] {
         if let Some(dir) = sysfs::find_hwmon_by_name(candidate)
             && dir.join("temp1_input").exists()
         {
-            return Some(dir);
+            return Some(CpuTempSource::Hwmon(dir));
         }
     }
-    None
+    let tz0 = Path::new("/sys/class/thermal/thermal_zone0/temp");
+    tz0.exists().then_some(CpuTempSource::ThermalZone(tz0))
 }
 
 fn detect_apu_power_hwmon() -> Option<PathBuf> {
@@ -658,9 +694,16 @@ fn detect_apu_power_hwmon() -> Option<PathBuf> {
 }
 
 fn detect_fan_hwmon() -> Option<PathBuf> {
+    for preferred in ["asus", "hp", "thinkpad", "dell_smm"] {
+        if let Some(dir) = sysfs::find_hwmon_by_name(preferred)
+            && (dir.join("fan1_input").exists() || dir.join("pwm1_enable").exists())
+        {
+            return Some(dir);
+        }
+    }
     sysfs::list_sorted_dir(Path::new("/sys/class/hwmon"))
         .into_iter()
-        .find(|d| d.join("fan1_input").exists())
+        .find(|d| d.join("fan1_input").exists() || d.join("pwm1").exists())
 }
 
 #[cfg(test)]

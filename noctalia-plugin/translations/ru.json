@@ -1,0 +1,95 @@
+{
+  "settings": {
+    "show_label": {
+      "label": "Показывать текст на баре",
+      "description": "Отображать ватты или профиль рядом с иконкой в баре Noctalia"
+    }
+  },
+  "common": {
+    "on": "ВКЛ",
+    "off": "ВЫКЛ",
+    "enable": "Вкл",
+    "disable": "Выкл",
+    "active": "Активен",
+    "apply": "Применить",
+    "na": "Н/Д",
+    "ac": "От сети",
+    "battery": "Батарея"
+  },
+  "tabs": {
+    "power": "Питание",
+    "fan": "Кулер и Turbo"
+  },
+  "modes": {
+    "auto": "Авто",
+    "silent": "Тихий",
+    "normal": "Обычный",
+    "performance": "Производительность",
+    "performance_short": "Произв.",
+    "custom": "Кастом"
+  },
+  "widget": {
+    "loading": "pwrctl: загрузка телеметрии...",
+    "tooltip_profile": "Профиль",
+    "tooltip_power": "Питание",
+    "tooltip_battery": "Батарея",
+    "tooltip_apu_pkg": "APU Pkg",
+    "tooltip_cpu_pkg": "CPU Pkg",
+    "tooltip_temp": "Температура CPU",
+    "tooltip_turbo": "Turbo Boost",
+    "tooltip_fan": "Кулер",
+    "tooltip_mode_auto": "Авто ({preset})",
+    "tooltip_rpm": "Обороты",
+    "tooltip_workload": "Нагрузка"
+  },
+  "panel": {
+    "title": "Power Control",
+    "applying": "Применяю изменения...",
+    "waiting": "Ожидание телеметрии pwrctl...",
+    "refresh_tooltip": "Обновить телеметрию (r)",
+    "apu_package": "Пакет APU",
+    "cpu_package": "Пакет CPU",
+    "battery_draw": "Расход батареи",
+    "bat_remaining": "~{hours}ч осталось",
+    "cpu_thermal": "Температура CPU",
+    "dgpu_sleeping": "D3cold · 0.00 W (сон)",
+    "dgpu_idling": "простой → D3cold",
+    "platform_aspm": "Платформа / ASPM",
+    "active_workload": "Активная нагрузка",
+    "profile_files": "Файлы профилей",
+    "no_profiles": "В этом файле нет профилей",
+    "freeze_dgpu": "Усыпить dGPU",
+    "err_format": "{label} (код {code}){detail}"
+  },
+  "fan": {
+    "sudo_hint": "Для управления без пароля выполните: sudo ./install.sh",
+    "cpu_temp": "Температура CPU",
+    "target_pct": "цель {pct}%",
+    "turbo_title": "Turbo Boost",
+    "turbo_on_desc": "Включён (максимальный буст)",
+    "turbo_off_desc": "Отключён (только базовая частота)",
+    "turbo_on_ghz": "Включён (до {ghz} ГГц)",
+    "turbo_off_ghz": "Отключён (база до {ghz} ГГц)",
+    "fan_on_title": "Обороты кулера: ВКЛ",
+    "fan_off_title": "Обороты кулера: ВЫКЛ",
+    "safety_hint": "Защита от перегрева (≥88°C): кулер принудительно на 100%!",
+    "off_pwm_hint": "Кулер остановлен (0% через {backend} · защита 88°C)",
+    "off_bios_hint": "Мин. обороты BIOS (для 0 RPM нужен nbfc · защита 88°C)",
+    "on_pwm_hint": "Активна кривая оборотов ({backend} 0–100% PWM)",
+    "on_tier_hint": "Активна кривая · профиль {tier} ({backend})",
+    "presets_title": "Пресеты оборотов",
+    "auto_title": "Автовыбор пресета",
+    "auto_active_desc": "Сейчас автовыбор: {preset}",
+    "auto_idle_desc": "Подбирает пресет по температуре, нагрузке и питанию",
+    "custom_active_btn": "Кастомная кривая (активна)",
+    "custom_use_btn": "Использовать кастомную кривую",
+    "custom_section_title": "Кастомные обороты по температуре",
+    "reset_curve_btn": "Сбросить кривую",
+    "action_fan": "Кулер",
+    "action_auto": "Автовыбор",
+    "action_preset": "Пресет {name}",
+    "action_custom": "Кастом",
+    "action_point": "Точка {index}",
+    "action_reset": "Сброс кривой"
+  }
+}

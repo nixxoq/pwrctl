@@ -1,0 +1,95 @@
+{
+  "settings": {
+    "show_label": {
+      "label": "Show bar text",
+      "description": "Display wattage or profile text next to the icon on the Noctalia bar"
+    }
+  },
+  "common": {
+    "on": "ON",
+    "off": "OFF",
+    "enable": "On",
+    "disable": "Off",
+    "active": "Active",
+    "apply": "Apply",
+    "na": "N/A",
+    "ac": "AC",
+    "battery": "Battery"
+  },
+  "tabs": {
+    "power": "Power",
+    "fan": "Fan & Turbo"
+  },
+  "modes": {
+    "auto": "Auto",
+    "silent": "Silent",
+    "normal": "Normal",
+    "performance": "Performance",
+    "performance_short": "Perf.",
+    "custom": "Custom"
+  },
+  "widget": {
+    "loading": "pwrctl: waiting for telemetry...",
+    "tooltip_profile": "Profile",
+    "tooltip_power": "Power",
+    "tooltip_battery": "Battery",
+    "tooltip_apu_pkg": "APU Pkg",
+    "tooltip_cpu_pkg": "CPU Pkg",
+    "tooltip_temp": "CPU Temp",
+    "tooltip_turbo": "Turbo Boost",
+    "tooltip_fan": "Fan",
+    "tooltip_mode_auto": "Auto ({preset})",
+    "tooltip_rpm": "Fans",
+    "tooltip_workload": "Workload"
+  },
+  "panel": {
+    "title": "Power Control",
+    "applying": "Applying changes...",
+    "waiting": "Waiting for pwrctl telemetry...",
+    "refresh_tooltip": "Refresh telemetry (r)",
+    "apu_package": "APU Package",
+    "cpu_package": "CPU Package",
+    "battery_draw": "Battery Draw",
+    "bat_remaining": "~{hours}h left",
+    "cpu_thermal": "CPU Thermal",
+    "dgpu_sleeping": "D3cold · 0.00 W (sleeping)",
+    "dgpu_idling": "idling → D3cold",
+    "platform_aspm": "Platform / ASPM",
+    "active_workload": "Active Workload",
+    "profile_files": "Profile Files",
+    "no_profiles": "No profiles in this file",
+    "freeze_dgpu": "Freeze dGPU",
+    "err_format": "{label} failed (exit {code}){detail}"
+  },
+  "fan": {
+    "sudo_hint": "For passwordless fan & turbo control, run: sudo ./install.sh",
+    "cpu_temp": "CPU Temperature",
+    "target_pct": "target {pct}%",
+    "turbo_title": "Turbo Boost",
+    "turbo_on_desc": "Enabled (maximum boost clock)",
+    "turbo_off_desc": "Disabled (base clock only)",
+    "turbo_on_ghz": "Enabled (up to {ghz} GHz)",
+    "turbo_off_ghz": "Disabled (base up to {ghz} GHz)",
+    "fan_on_title": "Fan speed: ON",
+    "fan_off_title": "Fan speed: OFF",
+    "safety_hint": "Overheat protection (≥88°C): fan forced to 100%!",
+    "off_pwm_hint": "Fan stopped (0% via {backend} · 88°C protection)",
+    "off_bios_hint": "BIOS min speed (0 RPM requires nbfc · 88°C protection)",
+    "on_pwm_hint": "Active fan curve ({backend} 0–100% PWM)",
+    "on_tier_hint": "Active curve · tier {tier} ({backend})",
+    "presets_title": "Fan speed presets",
+    "auto_title": "Auto preset selection",
+    "auto_active_desc": "Currently selected: {preset}",
+    "auto_idle_desc": "Picks preset by temperature, load, and power source",
+    "custom_active_btn": "Custom curve (active)",
+    "custom_use_btn": "Use custom curve",
+    "custom_section_title": "Custom speed by temperature",
+    "reset_curve_btn": "Reset curve",
+    "action_fan": "Fan",
+    "action_auto": "Auto mode",
+    "action_preset": "Preset {name}",
+    "action_custom": "Custom mode",
+    "action_point": "Point {index}",
+    "action_reset": "Reset curve"
+  }
+}

@@ -150,6 +150,33 @@ pub fn find_platform_profile_path() -> Option<PathBuf> {
     acpi_path.exists().then_some(acpi_path)
 }
 
+pub fn read_platform_profile_choices() -> Vec<String> {
+    let choices_path = list_sorted_dir(Path::new("/sys/class/platform-profile"))
+        .into_iter()
+        .map(|p| p.join("choices"))
+        .find(|p| p.exists())
+        .or_else(|| {
+            let acpi = PathBuf::from("/sys/firmware/acpi/platform_profile_choices");
+            acpi.exists().then_some(acpi)
+        });
+    let Some(path) = choices_path else {
+        return Vec::new();
+    };
+    let Some(raw) = read_trimmed(&path) else {
+        return Vec::new();
+    };
+    raw.split_whitespace().map(ToString::to_string).collect()
+}
+
+pub fn find_hwmon_pwm_paths(hwmon_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let pwm = hwmon_dir.join("pwm1");
+    let enable = hwmon_dir.join("pwm1_enable");
+    (
+        pwm.exists().then_some(pwm),
+        enable.exists().then_some(enable),
+    )
+}
+
 pub fn find_hwmon_by_name(target_name: &str) -> Option<PathBuf> {
     list_sorted_dir(Path::new("/sys/class/hwmon"))
         .into_iter()
