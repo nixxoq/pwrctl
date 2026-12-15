@@ -105,11 +105,12 @@ brightness_percent = 80                 # 1..100
 # Wayland compositor integration (via /usr/local/lib/pwrctl/wm-hook.sh).
 [profiles.ac-performance.wm]
 enabled = true
-compositor = "auto"                     # auto | niri | hyprland | sway | wlr-randr
+compositor = "auto"                     # auto | umbriel | niri | hyprland | sway | swayfx | mangowc | river | wayfire | labwc | dwl | wlroots | kde | gnome | cosmic
 detach_dgpu_outputs = false             # Disable outputs driven by dGPU
 refresh_rate_hz = 144                   # Target refresh rate for internal display
 output_name = "eDP-1"                   # Output name (defaults to detected internal panel)
 gpu_env = "auto"                        # "auto" (default GPU) | "igpu" (force Vulkan to iGPU)
+visual_effects = true                   # true (restore animations/blur/shadows) | false (disable for battery)
 
 [profiles.eco-work]
 description = "Balanced battery profile: boost on, 20W TDP, 60 Hz"

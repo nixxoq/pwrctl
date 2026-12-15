@@ -393,6 +393,7 @@ local function buildProfilesCard(st, groups)
         table.insert(groupBlocks, ui.column({ gap = 5, key = "grp-" .. gid }, groupChildren))
     end
 
+    local fxOff = st and st.visual_effects == false
     local actionRow = {
         ui.button({
             text = noctalia.tr("modes.auto"),
@@ -403,6 +404,18 @@ local function buildProfilesCard(st, groups)
             enabled = not busy,
             onClick = function()
                 runAction({ PWRCTL, "auto" }, "auto", false)
+            end,
+        }),
+        ui.button({
+            text = if fxOff then noctalia.tr("panel.fx_off") else noctalia.tr("panel.fx_on"),
+            glyph = "wand",
+            variant = if fxOff then "outline" else "primary",
+            controlSize = "sm",
+            flexGrow = 1,
+            enabled = not busy,
+            onClick = function()
+                local nextFx = if fxOff then "on" else "off"
+                runAction({ PWRCTL, "effects", nextFx }, "effects " .. nextFx, false)
             end,
         }),
     }
@@ -816,10 +829,30 @@ render = function()
         subtitle = string.format("%s · %s · %s (%s)", machine, powerSrc, profLabel, srcLabel)
     end
 
+    local showBarLabel = noctalia.state.get("bar_show_label")
+    if showBarLabel == nil then
+        showBarLabel = true
+    end
+
     local header = ui.row({ align = "center", gap = 6 }, {
         ui.column({ gap = 2, flexGrow = 1 }, {
             ui.label({ text = noctalia.tr("panel.title"), fontSize = 16, fontWeight = "bold", color = "on_surface" }),
             caption(subtitle),
+        }),
+        ui.button({
+            text = if showBarLabel then noctalia.tr("panel.bar_full") else noctalia.tr("panel.bar_icon"),
+            variant = "outline",
+            controlSize = "sm",
+            tooltip = noctalia.tr("panel.bar_toggle_tooltip"),
+            onClick = function()
+                local nextShow = not showBarLabel
+                noctalia.state.set("bar_show_label", nextShow)
+                noctalia.runAsync(
+                    { "noctalia", "msg", "config-set", "widget.pwrctl.show_label", if nextShow then "true" else "false" },
+                    function() end
+                )
+                render()
+            end,
         }),
         ui.button({
             glyph = "refresh",
@@ -863,6 +896,7 @@ end
 noctalia.state.watch("status", render)
 noctalia.state.watch("fan_status", render)
 noctalia.state.watch("profile_groups", render)
+noctalia.state.watch("bar_show_label", render)
 
 function onOpen()
     userToggled = false

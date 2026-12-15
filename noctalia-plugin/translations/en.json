@@ -40,6 +40,7 @@
     "tooltip_fan": "Fan",
     "tooltip_mode_auto": "Auto ({preset})",
     "tooltip_rpm": "Fans",
+    "tooltip_fx": "Visual FX",
     "tooltip_workload": "Workload"
   },
   "panel": {
@@ -47,6 +48,11 @@
     "applying": "Applying changes...",
     "waiting": "Waiting for pwrctl telemetry...",
     "refresh_tooltip": "Refresh telemetry (r)",
+    "bar_full": "Bar: Watts",
+    "bar_icon": "Bar: Icon",
+    "bar_toggle_tooltip": "Toggle bar text (icon-only vs watts)",
+    "fx_on": "FX: ON",
+    "fx_off": "FX: OFF",
     "apu_package": "APU Package",
     "cpu_package": "CPU Package",
     "battery_draw": "Battery Draw",

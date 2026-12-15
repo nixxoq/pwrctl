@@ -44,6 +44,7 @@ pub struct TelemetrySnapshot {
     dgpu_audio_control: Option<String>,
     dgpu_smi_power_w: Option<f64>,
     dgpu_smi_pstate: Option<String>,
+    visual_effects: Option<bool>,
     pcie_aspm: Option<String>,
     audio_power_save: Option<String>,
 }
@@ -137,6 +138,11 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
         (None, None, None, None, None)
     };
 
+    let visual_effects = state
+        .as_ref()
+        .and_then(|s| s.visual_effects)
+        .or_else(detect_effects_file_state);
+
     let pcie_aspm = sysfs::read_trimmed(Path::new("/sys/module/pcie_aspm/parameters/policy"))
         .map(|raw| extract_active_bracketed(&raw).to_string());
     let audio_power_save =
@@ -174,9 +180,22 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
         dgpu_audio_control,
         dgpu_smi_power_w,
         dgpu_smi_pstate,
+        visual_effects,
         pcie_aspm,
         audio_power_save,
     }
+}
+
+fn detect_effects_file_state() -> Option<bool> {
+    let config_dir = crate::config::resolve_user_config_dir()?;
+    let config_root = config_dir.parent()?;
+    if let Ok(raw) = fs::read_to_string(config_root.join("niri/pwrctl-effects.kdl")) {
+        return Some(!raw.contains("animations {\n    off\n}"));
+    }
+    if let Ok(raw) = fs::read_to_string(config_root.join("mango/pwrctl-effects.conf")) {
+        return Some(!raw.contains("animations=0"));
+    }
+    None
 }
 
 fn compute_rapl_watts(
@@ -428,6 +447,18 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
         let _ = writeln!(out, " | Audio PM={aud_ctrl}");
     }
 
+    if let Some(fx) = snap.visual_effects {
+        let _ = writeln!(
+            out,
+            "Visual FX : {}",
+            if fx {
+                "on (restored)"
+            } else {
+                "off (eco mode)"
+            }
+        );
+    }
+
     let aspm = snap.pcie_aspm.as_deref().unwrap_or("N/A");
     let hda_ps = snap.audio_power_save.as_deref().unwrap_or("N/A");
     let _ = writeln!(
@@ -464,6 +495,7 @@ struct SnapshotJson<'a> {
     dgpu_runtime_status: Option<&'a str>,
     dgpu_smi_power_w: Option<f64>,
     dgpu_smi_pstate: Option<&'a str>,
+    visual_effects: Option<bool>,
     pcie_aspm: Option<&'a str>,
 }
 
@@ -498,6 +530,7 @@ pub fn format_snapshot_json(snap: &TelemetrySnapshot) -> String {
         dgpu_runtime_status: snap.dgpu_runtime_status.as_deref(),
         dgpu_smi_power_w: round2(snap.dgpu_smi_power_w),
         dgpu_smi_pstate: snap.dgpu_smi_pstate.as_deref(),
+        visual_effects: snap.visual_effects,
         pcie_aspm: snap.pcie_aspm.as_deref(),
     };
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())

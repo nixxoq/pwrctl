@@ -14,12 +14,28 @@ detect_compositor() {
         printf 'umbriel\n'
     elif pgrep -x niri >/dev/null 2>&1; then
         printf 'niri\n'
-    elif pgrep -x Hyprland >/dev/null 2>&1; then
+    elif pgrep -x Hyprland >/dev/null 2>&1 || pgrep -x hyprland >/dev/null 2>&1; then
         printf 'hyprland\n'
     elif pgrep -x sway >/dev/null 2>&1; then
         printf 'sway\n'
+    elif pgrep -x mango >/dev/null 2>&1 || pgrep -x mangowc >/dev/null 2>&1; then
+        printf 'mangowc\n'
+    elif pgrep -x river >/dev/null 2>&1; then
+        printf 'river\n'
+    elif pgrep -x wayfire >/dev/null 2>&1; then
+        printf 'wayfire\n'
+    elif pgrep -x labwc >/dev/null 2>&1; then
+        printf 'labwc\n'
+    elif pgrep -x dwl >/dev/null 2>&1; then
+        printf 'dwl\n'
     elif pgrep -x kwin_wayland >/dev/null 2>&1; then
         printf 'kde\n'
+    elif pgrep -x gnome-shell >/dev/null 2>&1; then
+        printf 'gnome\n'
+    elif pgrep -x cosmic-comp >/dev/null 2>&1; then
+        printf 'cosmic\n'
+    elif command -v wlr-randr >/dev/null 2>&1 && wlr-randr >/dev/null 2>&1; then
+        printf 'wlroots\n'
     else
         printf 'unknown\n'
     fi
@@ -44,8 +60,12 @@ detach_dgpu_outputs() {
         out_name="${dir_name#${dgpu_card}-}"
         found=1
         case "$comp" in
-            umbriel|sway)
-                command -v wlr-randr >/dev/null 2>&1 && wlr-randr --output "$out_name" --off || true
+            umbriel|sway|swayfx|mangowc|river|wayfire|labwc|dwl|wlroots)
+                if command -v wlr-randr >/dev/null 2>&1; then
+                    wlr-randr --output "$out_name" --off || true
+                elif [[ "$comp" == sway* ]] && command -v swaymsg >/dev/null 2>&1; then
+                    swaymsg output "$out_name" disable >/dev/null 2>&1 || true
+                fi
                 ;;
             niri)
                 command -v niri >/dev/null 2>&1 && niri msg output "$out_name" off || true
@@ -55,6 +75,13 @@ detach_dgpu_outputs() {
                 ;;
             kde)
                 command -v kscreen-doctor >/dev/null 2>&1 && kscreen-doctor "output.$out_name.disable" || true
+                ;;
+            cosmic)
+                if command -v cosmic-randr >/dev/null 2>&1; then
+                    cosmic-randr disable "$out_name" || true
+                elif command -v wlr-randr >/dev/null 2>&1; then
+                    wlr-randr --output "$out_name" --off || true
+                fi
                 ;;
         esac
     done
@@ -70,7 +97,7 @@ set_refresh() {
     hz="${3:-60}"
 
     case "$comp" in
-        umbriel|sway)
+        umbriel|sway|swayfx|mangowc|river|wayfire|labwc|dwl|wlroots)
             if command -v wlr-randr >/dev/null 2>&1; then
                 local mode
                 mode="$(wlr-randr | awk -v out="$output" -v target="$hz" '
@@ -97,6 +124,8 @@ set_refresh() {
                 else
                     printf 'no mode near %sHz for %s\n' "$hz" "$output"
                 fi
+            elif [[ "$comp" == sway* ]] && command -v swaymsg >/dev/null 2>&1; then
+                swaymsg output "$output" mode "--custom" "*@${hz}Hz" >/dev/null 2>&1 || true
             fi
             ;;
         niri)
@@ -178,6 +207,194 @@ set_gpu_env() {
     esac
 }
 
+set_desktop_animations() {
+    local enabled="$1"
+    if command -v gsettings >/dev/null 2>&1; then
+        gsettings set org.gnome.desktop.interface enable-animations "$enabled" >/dev/null 2>&1 || true
+    fi
+}
+
+set_effects() {
+    local comp state
+    comp="$(detect_compositor "${1:-auto}")"
+    state="${2:-on}"
+
+    case "$state" in
+        on|off) ;;
+        *)
+            printf 'invalid visual effects state: %s (expected on or off)\n' "$state" >&2
+            exit 2
+            ;;
+    esac
+
+    case "$comp" in
+        umbriel)
+            if command -v umbriel >/dev/null 2>&1; then
+                if [[ "$state" == "off" ]]; then
+                    umbriel config set animation.enabled false >/dev/null 2>&1 || true
+                    umbriel config set appearance.blur.enabled false >/dev/null 2>&1 || true
+                    umbriel config set appearance.shadow.enabled false >/dev/null 2>&1 || true
+                    set_desktop_animations false
+                else
+                    umbriel config unset animation.enabled >/dev/null 2>&1 || true
+                    umbriel config unset appearance.blur.enabled >/dev/null 2>&1 || true
+                    umbriel config unset appearance.shadow.enabled >/dev/null 2>&1 || true
+                    set_desktop_animations true
+                fi
+                printf 'umbriel visual effects: %s\n' "$state"
+            fi
+            ;;
+        niri)
+            local niri_dir="${XDG_CONFIG_HOME:-$HOME/.config}/niri"
+            local effects_file="${niri_dir}/pwrctl-effects.kdl"
+            local main_cfg="${niri_dir}/config.kdl"
+            mkdir -p "$niri_dir"
+
+            if [[ -f "$main_cfg" ]] && ! grep -Fq 'pwrctl-effects.kdl' "$main_cfg"; then
+                printf '\ninclude optional=true "./pwrctl-effects.kdl"\n' >> "$main_cfg"
+            fi
+
+            if [[ "$state" == "off" ]]; then
+                cat > "$effects_file" <<'EOF'
+// Managed by pwrctl (visual_effects = false: battery eco mode)
+animations {
+    off
+}
+layout {
+    shadow {
+        off
+    }
+}
+blur {
+    off
+}
+window-rule {
+    opacity 1.0
+    background-effect {
+        blur false
+        xray false
+    }
+}
+layer-rule {
+    background-effect {
+        blur false
+        xray false
+    }
+}
+EOF
+                set_desktop_animations false
+            else
+                cat > "$effects_file" <<'EOF'
+// Managed by pwrctl (visual_effects = true: user defaults restored)
+EOF
+                set_desktop_animations true
+            fi
+
+            if [[ -z "${NIRI_SOCKET:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+                for sock in "${XDG_RUNTIME_DIR}"/niri.*.sock; do
+                    if [[ -S "$sock" ]]; then
+                        export NIRI_SOCKET="$sock"
+                        break
+                    fi
+                done
+            fi
+
+            if command -v niri >/dev/null 2>&1 && [[ -n "${NIRI_SOCKET:-}" ]]; then
+                niri msg action load-config-file >/dev/null 2>&1 || true
+            fi
+            printf 'niri visual effects: %s\n' "$state"
+            ;;
+        hyprland)
+            if command -v hyprctl >/dev/null 2>&1; then
+                if [[ "$state" == "off" ]]; then
+                    hyprctl --batch "keyword animations:enabled 0; keyword decoration:blur:enabled 0; keyword decoration:shadow:enabled 0" >/dev/null 2>&1 || true
+                    set_desktop_animations false
+                else
+                    hyprctl reload >/dev/null 2>&1 || true
+                    set_desktop_animations true
+                fi
+                printf 'hyprland visual effects: %s\n' "$state"
+            fi
+            ;;
+        sway|swayfx)
+            if [[ -z "${SWAYSOCK:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+                for sock in "${XDG_RUNTIME_DIR}"/sway-ipc.*.sock; do
+                    if [[ -S "$sock" ]]; then
+                        export SWAYSOCK="$sock"
+                        break
+                    fi
+                done
+            fi
+            if command -v swaymsg >/dev/null 2>&1; then
+                if [[ "$state" == "off" ]]; then
+                    swaymsg 'blur disable' >/dev/null 2>&1 || true
+                    swaymsg 'shadows disable' >/dev/null 2>&1 || true
+                    swaymsg 'dim_inactive 0.0' >/dev/null 2>&1 || true
+                    swaymsg '[app_id=".*"] opacity 1.0' >/dev/null 2>&1 || true
+                    swaymsg '[class=".*"] opacity 1.0' >/dev/null 2>&1 || true
+                    set_desktop_animations false
+                else
+                    swaymsg reload >/dev/null 2>&1 || true
+                    set_desktop_animations true
+                fi
+                printf '%s visual effects: %s\n' "$comp" "$state"
+            fi
+            ;;
+        mangowc)
+            local mango_dir="${XDG_CONFIG_HOME:-$HOME/.config}/mango"
+            local effects_file="${mango_dir}/pwrctl-effects.conf"
+            local main_cfg="${mango_dir}/config.conf"
+            mkdir -p "$mango_dir"
+
+            if [[ -f "$main_cfg" ]] && ! grep -Fq 'pwrctl-effects.conf' "$main_cfg"; then
+                printf '\nsource=~/.config/mango/pwrctl-effects.conf\n' >> "$main_cfg"
+            fi
+
+            if [[ "$state" == "off" ]]; then
+                cat > "$effects_file" <<'EOF'
+# Managed by pwrctl (visual_effects = false: battery eco mode)
+animations=0
+blur=0
+shadows=0
+EOF
+                set_desktop_animations false
+            else
+                cat > "$effects_file" <<'EOF'
+# Managed by pwrctl (visual_effects = true: user defaults restored)
+EOF
+                set_desktop_animations true
+            fi
+
+            if command -v mmsg >/dev/null 2>&1; then
+                mmsg -d reload_config >/dev/null 2>&1 || true
+            fi
+            printf 'mangowc visual effects: %s\n' "$state"
+            ;;
+        kde)
+            if command -v kwriteconfig6 >/dev/null 2>&1; then
+                if [[ "$state" == "off" ]]; then
+                    kwriteconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor 0 || true
+                else
+                    kwriteconfig6 --file kdeglobals --group KDE --key AnimationDurationFactor --delete || true
+                fi
+                command -v qdbus6 >/dev/null 2>&1 && qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
+                printf 'kde visual effects: %s\n' "$state"
+            fi
+            ;;
+        gnome|cosmic|river|wayfire|labwc|dwl|wlroots)
+            if [[ "$state" == "off" ]]; then
+                set_desktop_animations false
+            else
+                set_desktop_animations true
+            fi
+            printf '%s visual effects (toolkit animations): %s\n' "$comp" "$state"
+            ;;
+        *)
+            printf 'visual effects toggle not supported for compositor: %s\n' "$comp"
+            ;;
+    esac
+}
+
 case "$cmd" in
     detach-dgpu-outputs)
         detach_dgpu_outputs "$@"
@@ -188,11 +405,14 @@ case "$cmd" in
     set-gpu-env)
         set_gpu_env "$@"
         ;;
+    set-effects)
+        set_effects "$@"
+        ;;
     notify)
         send_notify "$@"
         ;;
     *)
-        printf 'usage: %s {detach-dgpu-outputs|set-refresh|set-gpu-env|notify} ...\n' "$0" >&2
+        printf 'usage: %s {detach-dgpu-outputs|set-refresh|set-gpu-env|set-effects|notify} ...\n' "$0" >&2
         exit 2
         ;;
 esac

@@ -40,6 +40,7 @@
     "tooltip_fan": "Кулер",
     "tooltip_mode_auto": "Авто ({preset})",
     "tooltip_rpm": "Оберти",
+    "tooltip_fx": "Ефекти FX",
     "tooltip_workload": "Навантаження"
   },
   "panel": {
@@ -47,6 +48,11 @@
     "applying": "Застосування змін...",
     "waiting": "Очікування телеметрії pwrctl...",
     "refresh_tooltip": "Оновити телеметрію (r)",
+    "bar_full": "Бар: Вати",
+    "bar_icon": "Бар: Іконка",
+    "bar_toggle_tooltip": "Перемкнути текст на панелі (лише іконка або вати)",
+    "fx_on": "FX: УВІМК",
+    "fx_off": "FX: ВИМК",
     "apu_package": "Пакет APU",
     "cpu_package": "Пакет CPU",
     "battery_draw": "Споживання батареї",

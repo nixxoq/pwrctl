@@ -1,6 +1,6 @@
 [package]
 name = "pwrctl"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 authors = ["NixxO <nixxoq@outlook.com>"]
 description = "A simple linux power profile manager"

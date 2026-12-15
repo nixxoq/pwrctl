@@ -47,6 +47,8 @@ pub struct RuntimeState {
     pub active_workload: Option<String>,
     #[serde(default)]
     pub last_workload_epoch: Option<u64>,
+    #[serde(default)]
+    pub visual_effects: Option<bool>,
 }
 
 pub fn now_epoch_secs() -> u64 {
@@ -463,6 +465,7 @@ pub fn apply_profile(
         }
     }
 
+    let mut applied_visual_effects = None;
     if let Some(wm_cfg) = &profile.wm
         && wm_cfg.enabled.unwrap_or(false)
     {
@@ -501,6 +504,11 @@ pub fn apply_profile(
                 .map_or_else(String::new, |g| g.vk_device_id());
             reports.push(wm::run_wm_hook(&["set-gpu-env", gpu_env, &vk_id], mode));
         }
+        if let Some(effects_on) = wm_cfg.visual_effects {
+            let state_arg = if effects_on { "on" } else { "off" };
+            reports.push(wm::run_wm_hook(&["set-effects", comp, state_arg], mode));
+            applied_visual_effects = Some(effects_on);
+        }
     }
 
     if use_force && hw.dgpu.is_some() {
@@ -519,12 +527,14 @@ pub fn apply_profile(
 
     if mode == ApplyMode::Live {
         let ac_online = is_ac_online(hw).unwrap_or(true);
+        let prev_effects = read_runtime_state().and_then(|s| s.visual_effects);
         write_runtime_state(&RuntimeState {
             active_profile: profile_name.to_string(),
             source,
             ac_online,
             active_workload: ctx.active_workload.clone(),
             last_workload_epoch: ctx.last_workload_epoch,
+            visual_effects: applied_visual_effects.or(prev_effects),
         })?;
         if ctx.notify_mode == NotifyMode::Send {
             let title = format!("pwrctl: {profile_name}");
@@ -1206,6 +1216,29 @@ fn apply_dgpu_force(
     }
 }
 
+pub fn set_visual_effects(
+    enabled: bool,
+    compositor: &str,
+    hw: &HardwareInfo,
+    mode: ApplyMode,
+) -> Result<KnobReport, PwrctlError> {
+    let state_arg = if enabled { "on" } else { "off" };
+    let report = wm::run_wm_hook(&["set-effects", compositor, state_arg], mode);
+    if mode == ApplyMode::Live && report.outcome == KnobOutcome::Applied {
+        let mut state = read_runtime_state().unwrap_or_else(|| RuntimeState {
+            active_profile: "manual".to_string(),
+            source: ApplySource::Manual,
+            ac_online: is_ac_online(hw).unwrap_or(true),
+            active_workload: None,
+            last_workload_epoch: None,
+            visual_effects: Some(enabled),
+        });
+        state.visual_effects = Some(enabled);
+        let _ = write_runtime_state(&state);
+    }
+    Ok(report)
+}
+
 fn write_runtime_state(state: &RuntimeState) -> Result<(), PwrctlError> {
     let path = Path::new(STATE_PATH);
     if let Some(parent) = path.parent() {
@@ -1257,6 +1290,7 @@ mod tests {
             ac_online: false,
             active_workload: None,
             last_workload_epoch: None,
+            visual_effects: None,
         };
 
         let ctx_normal_bat = TriggerContext {
@@ -1327,6 +1361,7 @@ mod tests {
             ac_online: true,
             active_workload: None,
             last_workload_epoch: None,
+            visual_effects: None,
         };
         let ctx_ac = TriggerContext {
             ac_online: true,
@@ -1381,6 +1416,7 @@ mod tests {
             ac_online: false,
             active_workload: Some("process:blender".to_string()),
             last_workload_epoch: Some(1000),
+            visual_effects: None,
         };
         assert_eq!(
             evaluate_auto(&cfg, &ctx_bat, Some(&prev_wl), None, 1030, ForceMode::Off),

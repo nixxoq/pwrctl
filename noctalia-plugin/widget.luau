@@ -127,16 +127,30 @@ local function buildTooltip(st, fan)
             value = string.format("%s / %s RPM", tostring(st.fan1_rpm or "?"), tostring(st.fan2_rpm or "?")),
         })
     end
+    if st.visual_effects ~= nil then
+        table.insert(rows, {
+            key = noctalia.tr("widget.tooltip_fx"),
+            value = if st.visual_effects then noctalia.tr("common.on") else noctalia.tr("common.off"),
+        })
+    end
     if st.active_workload then
         table.insert(rows, { key = noctalia.tr("widget.tooltip_workload"), value = tostring(st.active_workload) })
     end
     return rows
 end
 
+local function isShowLabel()
+    local override = noctalia.state.get("bar_show_label")
+    if override ~= nil then
+        return override == true
+    end
+    return noctalia.getConfig("show_label") ~= false
+end
+
 local function render()
     local st = noctalia.state.get("status")
     local fan = noctalia.state.get("fan_status")
-    local showLabel = noctalia.getConfig("show_label") ~= false
+    local showLabel = isShowLabel()
     local vertical = barWidget.isVertical()
     local glyph, glyphColor = pickGlyph(st, fan)
     local watts, wattsColor = displayWatts(st)
@@ -168,8 +182,10 @@ end
 
 noctalia.state.watch("status", render)
 noctalia.state.watch("fan_status", render)
+noctalia.state.watch("bar_show_label", render)
 
 function onConfigChanged()
+    noctalia.state.set("bar_show_label", noctalia.getConfig("show_label") ~= false)
     render()
 end
 
@@ -181,4 +197,5 @@ function onClick()
     noctalia.togglePanel(PANEL_ID)
 end
 
+noctalia.state.set("bar_show_label", noctalia.getConfig("show_label") ~= false)
 render()

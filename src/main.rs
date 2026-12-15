@@ -21,7 +21,7 @@ use clap::Parser;
 use serde::Serialize;
 
 use crate::apply::{ApplyContext, ApplySource, AutoDecision, ForceMode, NotifyMode};
-use crate::cli::{Cli, CommandKind, FanCommand, FanToggle, TurboAction};
+use crate::cli::{Cli, CommandKind, EffectsAction, FanCommand, FanToggle, TurboAction};
 use crate::config::{DEFAULT_CONFIG_PATH, RefreshRateSelection, TriggerPower};
 use crate::doctor::CheckLevel;
 use crate::error::PwrctlError;
@@ -315,6 +315,39 @@ fn run() -> Result<(), PwrctlError> {
         }
         CommandKind::Fan { command } => {
             handle_fan(command, &hw)?;
+        }
+        CommandKind::Effects {
+            action,
+            compositor,
+            dry_run,
+        } => {
+            let mode = if *dry_run {
+                ApplyMode::DryRun
+            } else {
+                ApplyMode::Live
+            };
+            if mode == ApplyMode::Live && !is_effective_root() && can_sudo_pwrctl() {
+                return reexec_with_sudo();
+            }
+            let current = apply::read_runtime_state()
+                .and_then(|s| s.visual_effects)
+                .unwrap_or(true);
+            let target_enabled = match action {
+                EffectsAction::On => true,
+                EffectsAction::Off => false,
+                EffectsAction::Toggle => !current,
+            };
+            let report = apply::set_visual_effects(target_enabled, compositor, &hw, mode)?;
+            print_apply_reports(
+                if target_enabled {
+                    "effects:on"
+                } else {
+                    "effects:off"
+                },
+                ApplySource::Manual,
+                mode,
+                &[report],
+            );
         }
     }
 

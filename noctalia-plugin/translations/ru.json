@@ -40,6 +40,7 @@
     "tooltip_fan": "Кулер",
     "tooltip_mode_auto": "Авто ({preset})",
     "tooltip_rpm": "Обороты",
+    "tooltip_fx": "Эффекты FX",
     "tooltip_workload": "Нагрузка"
   },
   "panel": {
@@ -47,6 +48,11 @@
     "applying": "Применяю изменения...",
     "waiting": "Ожидание телеметрии pwrctl...",
     "refresh_tooltip": "Обновить телеметрию (r)",
+    "bar_full": "Бар: Ватты",
+    "bar_icon": "Бар: Иконка",
+    "bar_toggle_tooltip": "Переключить текст на баре (только иконка или ватты)",
+    "fx_on": "FX: ВКЛ",
+    "fx_off": "FX: ВЫКЛ",
     "apu_package": "Пакет APU",
     "cpu_package": "Пакет CPU",
     "battery_draw": "Расход батареи",

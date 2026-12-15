@@ -103,6 +103,25 @@ pub enum CommandKind {
         #[command(subcommand)]
         command: FanCommand,
     },
+    /// Toggle compositor visual effects and animations (Umbriel, Niri, Hyprland, Sway/SwayFX, MangoWC, KDE, GNOME, wlroots).
+    Effects {
+        /// Action: on (restore effects), off (disable animations/blur/shadows), or toggle.
+        #[arg(value_enum, default_value_t = EffectsAction::Toggle)]
+        action: EffectsAction,
+        /// Compositor override (auto, umbriel, niri, hyprland, sway, swayfx, mangowc, river, wayfire, labwc, dwl, wlroots, kde, gnome, cosmic).
+        #[arg(long, default_value = "auto")]
+        compositor: String,
+        /// Show planned changes without applying them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
+pub enum EffectsAction {
+    On,
+    Off,
+    Toggle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]

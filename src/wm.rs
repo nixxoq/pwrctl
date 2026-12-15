@@ -16,6 +16,9 @@ pub struct UserSession {
     wayland_display: String,
     xdg_runtime_dir: String,
     dbus_addr: Option<String>,
+    niri_socket: Option<String>,
+    sway_socket: Option<String>,
+    hyprland_signature: Option<String>,
 }
 
 pub fn discover_wayland_session() -> Option<UserSession> {
@@ -44,19 +47,33 @@ pub fn discover_wayland_session() -> Option<UserSession> {
             continue;
         };
         let mut wayland_sock = None;
+        let mut niri_sock = None;
+        let mut sway_sock = None;
         for rt_entry in rt_entries.flatten() {
             let os_name = rt_entry.file_name();
-            if let Some(name) = os_name.to_str()
-                && name.starts_with("wayland-")
-                && !name.ends_with(".lock")
-            {
-                wayland_sock = Some(name.to_string());
-                break;
+            if let Some(name) = os_name.to_str() {
+                if wayland_sock.is_none()
+                    && name.starts_with("wayland-")
+                    && !name.ends_with(".lock")
+                {
+                    wayland_sock = Some(name.to_string());
+                } else if niri_sock.is_none()
+                    && name.starts_with("niri.")
+                    && name.ends_with(".sock")
+                {
+                    niri_sock = Some(rt_entry.path().display().to_string());
+                } else if sway_sock.is_none()
+                    && name.starts_with("sway-ipc.")
+                    && name.ends_with(".sock")
+                {
+                    sway_sock = Some(rt_entry.path().display().to_string());
+                }
             }
         }
         let Some(wayland_display) = wayland_sock else {
             continue;
         };
+        let hyprland_signature = detect_hyprland_signature(&runtime_dir);
         let username = lookup_username_by_uid(uid)?;
         let xdg_runtime_dir = runtime_dir.display().to_string();
         let bus_path = runtime_dir.join("bus");
@@ -70,7 +87,27 @@ pub fn discover_wayland_session() -> Option<UserSession> {
             wayland_display,
             xdg_runtime_dir,
             dbus_addr,
+            niri_socket: niri_sock,
+            sway_socket: sway_sock,
+            hyprland_signature,
         });
+    }
+    None
+}
+
+fn detect_hyprland_signature(runtime_dir: &Path) -> Option<String> {
+    let hypr_dir = runtime_dir.join("hypr");
+    let entries = fs::read_dir(&hypr_dir)
+        .or_else(|_| fs::read_dir("/tmp/hypr"))
+        .ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && path.join(".socket.sock").exists()
+            && let Some(sig) = entry.file_name().to_str()
+        {
+            return Some(sig.to_string());
+        }
     }
     None
 }
@@ -107,14 +144,39 @@ pub fn run_wm_hook(args: &[&str], mode: ApplyMode) -> KnobReport {
 
     let current_user = env::var("USER").unwrap_or_default();
     let output = if current_user == session.username {
-        Command::new(WM_HOOK_PATH).args(args).output()
+        let mut cmd = Command::new(WM_HOOK_PATH);
+        for (key, val) in [
+            ("NIRI_SOCKET", session.niri_socket.as_deref()),
+            ("SWAYSOCK", session.sway_socket.as_deref()),
+            (
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                session.hyprland_signature.as_deref(),
+            ),
+        ] {
+            if env::var_os(key).is_none()
+                && let Some(v) = val
+            {
+                cmd.env(key, v);
+            }
+        }
+        cmd.args(args).output()
     } else {
         let mut cmd = Command::new("/usr/bin/runuser");
         cmd.args(["-u", &session.username, "--", "env"])
             .arg(format!("WAYLAND_DISPLAY={}", session.wayland_display))
             .arg(format!("XDG_RUNTIME_DIR={}", session.xdg_runtime_dir));
-        if let Some(bus) = &session.dbus_addr {
-            cmd.arg(format!("DBUS_SESSION_BUS_ADDRESS={bus}"));
+        for (key, val) in [
+            ("DBUS_SESSION_BUS_ADDRESS", session.dbus_addr.as_deref()),
+            ("NIRI_SOCKET", session.niri_socket.as_deref()),
+            ("SWAYSOCK", session.sway_socket.as_deref()),
+            (
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                session.hyprland_signature.as_deref(),
+            ),
+        ] {
+            if let Some(v) = val {
+                cmd.arg(format!("{key}={v}"));
+            }
         }
         cmd.arg(WM_HOOK_PATH).args(args).output()
     };

@@ -161,6 +161,7 @@ pub struct WmConfig {
     pub refresh_rate_hz: Option<u32>,
     pub output_name: Option<String>,
     pub gpu_env: Option<String>,
+    pub visual_effects: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -284,6 +285,7 @@ struct ProfileTemplate<'a> {
     detach_dgpu: bool,
     refresh_hz: Option<u32>,
     gpu_env: Option<&'a str>,
+    visual_effects: Option<bool>,
 }
 
 fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>) -> Profile {
@@ -338,6 +340,7 @@ fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>
             refresh_rate_hz: spec.refresh_hz,
             output_name: Some(output_name.to_string()),
             gpu_env: spec.gpu_env.filter(|_| has_dgpu).map(ToString::to_string),
+            visual_effects: spec.visual_effects,
         }),
     }
 }
@@ -429,6 +432,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
                 detach_dgpu: has_dgpu,
                 refresh_hz: bat_refresh_hz,
                 gpu_env: Some("igpu"),
+                visual_effects: Some(false),
             },
         ),
     );
@@ -458,6 +462,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
                 detach_dgpu: false,
                 refresh_hz: bat_refresh_hz,
                 gpu_env: Some("igpu"),
+                visual_effects: Some(false),
             },
         ),
     );
@@ -487,6 +492,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
                 detach_dgpu: false,
                 refresh_hz: ac_refresh_hz,
                 gpu_env: Some("auto"),
+                visual_effects: Some(true),
             },
         ),
     );
@@ -1002,7 +1008,7 @@ impl_merge_options!(IGpuConfig => dpm_level, dpm_state, panel_power_savings);
 impl_merge_options!(DGpuConfig => rtd3_runtime_pm, force_sleep, protected_processes, pci_remove_on_fail);
 impl_merge_options!(SystemConfig => pcie_aspm, pci_runtime_pm, pci_pm_exclude_drivers, pci_pm_exclude_devices, audio_power_save_sec, wifi_power_save, usb_autosuspend);
 impl_merge_options!(DisplayConfig => brightness_percent);
-impl_merge_options!(WmConfig => enabled, compositor, detach_dgpu_outputs, refresh_rate_hz, output_name, gpu_env);
+impl_merge_options!(WmConfig => enabled, compositor, detach_dgpu_outputs, refresh_rate_hz, output_name, gpu_env, visual_effects);
 
 impl Merge for Profile {
     fn merge(&mut self, other: Self) {
