@@ -13,7 +13,7 @@ use crate::config::{
     RyzenAdjConfig, RyzenAdjMode, SystemConfig, TriggerPower, TriggerRule,
 };
 use crate::error::PwrctlError;
-use crate::hardware::{BoostKnob, HardwareInfo, UNSTABLE_WIFI_DRIVERS};
+use crate::hardware::{BoostKnob, GpuTopology, HardwareInfo, UNSTABLE_WIFI_DRIVERS};
 use crate::sysfs::{ApplyMode, KnobOutcome, KnobReport};
 use crate::workload::DetectedWorkload;
 use crate::{sysfs, wm};
@@ -427,15 +427,23 @@ pub fn apply_profile(
         apply_intel_rapl(rapl, hw, mode, &mut reports);
     }
 
+    let topology = hw.gpu_topology;
+    // Defense-in-depth: dual-GPU actions require both hybrid topology and two physical GPUs.
+    let is_hybrid = hw.is_hybrid() && hw.igpu.is_some() && hw.dgpu.is_some();
+    let skip_reason = || format!("ignored in single-GPU mode ({})", topology.as_str());
+
+    reports.extend(wm::sync_wayland_gpu_env(topology, mode));
+
     if let Some(igpu) = &profile.igpu {
         apply_igpu(igpu, hw, mode, &mut reports);
     }
 
-    let dgpu_managed = profile
-        .dgpu
-        .as_ref()
-        .and_then(|d| d.rtd3_runtime_pm)
-        .is_some();
+    let dgpu_managed = is_hybrid
+        && profile
+            .dgpu
+            .as_ref()
+            .and_then(|d| d.rtd3_runtime_pm)
+            .is_some();
     let use_force = force_mode == ForceMode::Force
         || profile
             .dgpu
@@ -443,26 +451,39 @@ pub fn apply_profile(
             .and_then(|d| d.force_sleep)
             .unwrap_or(false);
 
-    if let Some(dgpu_hw) = &hw.dgpu {
-        let dgpu_sysfs = Path::new("/sys/bus/pci/devices").join(&dgpu_hw.gpu.pci_addr);
-        if !use_force && !dgpu_sysfs.exists() {
-            reports.push(sysfs::write_sysfs(
-                Path::new("/sys/bus/pci/rescan"),
-                "1",
-                mode,
-            ));
-        }
+    if is_hybrid {
+        if let Some(dgpu_hw) = &hw.dgpu {
+            let dgpu_sysfs = Path::new("/sys/bus/pci/devices").join(&dgpu_hw.gpu.pci_addr);
+            if !use_force && !dgpu_sysfs.exists() {
+                reports.push(sysfs::write_sysfs(
+                    Path::new("/sys/bus/pci/rescan"),
+                    "1",
+                    mode,
+                ));
+            }
 
+            if let Some(dgpu) = &profile.dgpu
+                && let Some(ctrl) = dgpu.rtd3_runtime_pm
+            {
+                for addr in dgpu_hw.pci_pm_addrs() {
+                    let path = Path::new("/sys/bus/pci/devices")
+                        .join(addr)
+                        .join("power/control");
+                    reports.push(sysfs::write_sysfs(&path, ctrl.as_str(), mode));
+                }
+            }
+        }
+    } else {
         if let Some(dgpu) = &profile.dgpu
             && let Some(ctrl) = dgpu.rtd3_runtime_pm
         {
-            for addr in dgpu_hw.pci_pm_addrs() {
-                let path = Path::new("/sys/bus/pci/devices")
-                    .join(addr)
-                    .join("power/control");
-                reports.push(sysfs::write_sysfs(&path, ctrl.as_str(), mode));
-            }
+            reports.push(KnobReport::skipped(
+                "dgpu:rtd3_runtime_pm",
+                ctrl.as_str(),
+                skip_reason(),
+            ));
         }
+        ensure_primary_gpu_pm_on(hw, mode, &mut reports);
     }
 
     let mut applied_visual_effects = None;
@@ -470,19 +491,25 @@ pub fn apply_profile(
         && wm_cfg.enabled.unwrap_or(false)
     {
         let comp = wm_cfg.compositor.as_deref().unwrap_or("auto");
-        if wm_cfg.detach_dgpu_outputs.unwrap_or(false)
-            && let Some(dgpu_hw) = &hw.dgpu
-        {
-            if let Some(dgpu_card) = dgpu_hw.gpu.drm_card.as_deref() {
-                reports.push(wm::run_wm_hook(
-                    &["detach-dgpu-outputs", comp, dgpu_card],
-                    mode,
-                ));
+        if wm_cfg.detach_dgpu_outputs.unwrap_or(false) {
+            if is_hybrid && let Some(dgpu_hw) = &hw.dgpu {
+                if let Some(dgpu_card) = dgpu_hw.gpu.drm_card.as_deref() {
+                    reports.push(wm::run_wm_hook(
+                        &["detach-dgpu-outputs", comp, dgpu_card],
+                        mode,
+                    ));
+                } else {
+                    reports.push(KnobReport::skipped(
+                        "wm-hook:detach-dgpu-outputs",
+                        comp.to_string(),
+                        "dGPU has no DRM card node",
+                    ));
+                }
             } else {
                 reports.push(KnobReport::skipped(
                     "wm-hook:detach-dgpu-outputs",
                     comp.to_string(),
-                    "dGPU has no DRM card node",
+                    skip_reason(),
                 ));
             }
         }
@@ -495,14 +522,20 @@ pub fn apply_profile(
                 mode,
             ));
         }
-        if let Some(gpu_env) = &wm_cfg.gpu_env
-            && hw.dgpu.is_some()
-        {
-            let vk_id = hw
-                .igpu
-                .as_ref()
-                .map_or_else(String::new, |g| g.vk_device_id());
-            reports.push(wm::run_wm_hook(&["set-gpu-env", gpu_env, &vk_id], mode));
+        if let Some(gpu_env) = &wm_cfg.gpu_env {
+            if is_hybrid {
+                let vk_id = hw
+                    .igpu
+                    .as_ref()
+                    .map_or_else(String::new, |g| g.vk_device_id());
+                reports.push(wm::run_wm_hook(&["set-gpu-env", gpu_env, &vk_id], mode));
+            } else {
+                reports.push(KnobReport::skipped(
+                    "wm-hook:set-gpu-env",
+                    gpu_env.clone(),
+                    skip_reason(),
+                ));
+            }
         }
         if let Some(effects_on) = wm_cfg.visual_effects {
             let state_arg = if effects_on { "on" } else { "off" };
@@ -511,12 +544,20 @@ pub fn apply_profile(
         }
     }
 
-    if use_force && hw.dgpu.is_some() {
-        apply_dgpu_force(profile.dgpu.as_ref(), hw, mode, &mut reports);
+    if use_force {
+        if is_hybrid {
+            apply_dgpu_force(profile.dgpu.as_ref(), hw, mode, &mut reports);
+        } else {
+            reports.push(KnobReport::skipped(
+                "dgpu:force_sleep",
+                "disabled",
+                skip_reason(),
+            ));
+        }
     }
 
     if let Some(sys) = &profile.system {
-        apply_system(sys, hw, dgpu_managed, mode, &mut reports);
+        apply_system(sys, hw, is_hybrid, dgpu_managed, mode, &mut reports);
     }
 
     if let Some(disp) = &profile.display
@@ -779,12 +820,47 @@ fn apply_ryzenadj(cfg: &RyzenAdjConfig, mode: ApplyMode) -> KnobReport {
     }
 }
 
+fn ensure_primary_gpu_pm_on(hw: &HardwareInfo, mode: ApplyMode, reports: &mut Vec<KnobReport>) {
+    for addr in hw.protected_primary_gpu_pci_addrs() {
+        let ctrl_path = Path::new("/sys/bus/pci/devices")
+            .join(addr)
+            .join("power/control");
+        if sysfs::read_trimmed(&ctrl_path).as_deref() == Some("auto") {
+            let mut r = sysfs::write_sysfs(&ctrl_path, "on", mode);
+            if r.detail.is_none() {
+                r.detail = Some(Cow::Borrowed(
+                    "restored primary GPU power/control=on (single-GPU protection)",
+                ));
+            }
+            reports.push(r);
+        }
+    }
+}
+
 fn apply_igpu(
     igpu: &crate::config::IGpuConfig,
     hw: &HardwareInfo,
     mode: ApplyMode,
     reports: &mut Vec<KnobReport>,
 ) {
+    if hw.gpu_topology == GpuTopology::DiscreteOnly || hw.igpu.is_none() {
+        if igpu.dpm_level.is_some() || igpu.dpm_state.is_some() {
+            reports.push(KnobReport::skipped(
+                "igpu:dpm",
+                "-",
+                format!("no active integrated GPU ({})", hw.gpu_topology.as_str()),
+            ));
+        }
+        if let Some(abm) = igpu.panel_power_savings {
+            reports.push(KnobReport::skipped(
+                "panel_power_savings",
+                abm.to_string(),
+                format!("no active integrated GPU ({})", hw.gpu_topology.as_str()),
+            ));
+        }
+        return;
+    }
+
     if let Some(card_dev) = hw
         .igpu
         .as_ref()
@@ -822,6 +898,7 @@ fn apply_igpu(
 fn apply_system(
     sys: &SystemConfig,
     hw: &HardwareInfo,
+    is_hybrid: bool,
     dgpu_managed: bool,
     mode: ApplyMode,
     reports: &mut Vec<KnobReport>,
@@ -847,11 +924,23 @@ fn apply_system(
             Some(list) => list.iter().map(String::as_str).collect(),
             None => HashSet::new(),
         };
+        let protected_gpu_addrs: HashSet<&str> = if is_hybrid {
+            HashSet::new()
+        } else {
+            hw.protected_primary_gpu_pci_addrs().into_iter().collect()
+        };
+        let protected_gpu_driver = (!is_hybrid).then(|| hw.primary_gpu_driver()).flatten();
 
         let mut updated = 0usize;
         let mut skipped = 0usize;
         for mut dev in sysfs::list_pci_devices() {
             let addr = dev.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if protected_gpu_addrs.contains(addr) {
+                dev.push("power/control");
+                let _ = sysfs::write_sysfs(&dev, "on", mode);
+                skipped += 1;
+                continue;
+            }
             if dgpu_managed
                 && hw
                     .dgpu
@@ -865,16 +954,22 @@ fn apply_system(
                 skipped += 1;
                 continue;
             }
-            if let Some(drv) = sysfs::read_pci_driver_name(&dev)
-                && excl_drivers.contains(drv.as_str())
-            {
-                // Explicitly restore unstable Wi-Fi drivers to 'on' if another tool left them 'auto'.
-                if UNSTABLE_WIFI_DRIVERS.contains(&drv.as_str()) {
+            if let Some(drv) = sysfs::read_pci_driver_name(&dev) {
+                if protected_gpu_driver.is_some_and(|pd| pd == drv.as_str()) {
                     dev.push("power/control");
                     let _ = sysfs::write_sysfs(&dev, "on", mode);
+                    skipped += 1;
+                    continue;
                 }
-                skipped += 1;
-                continue;
+                if excl_drivers.contains(drv.as_str()) {
+                    // Explicitly restore unstable Wi-Fi drivers to 'on' if another tool left them 'auto'.
+                    if UNSTABLE_WIFI_DRIVERS.contains(&drv.as_str()) {
+                        dev.push("power/control");
+                        let _ = sysfs::write_sysfs(&dev, "on", mode);
+                    }
+                    skipped += 1;
+                    continue;
+                }
             }
             dev.push("power/control");
             let r = sysfs::write_sysfs(&dev, pci_pm.as_str(), mode);
@@ -1069,6 +1164,9 @@ fn apply_dgpu_force(
     mode: ApplyMode,
     reports: &mut Vec<KnobReport>,
 ) {
+    if !hw.is_hybrid() || hw.igpu.is_none() {
+        return;
+    }
     let Some(dgpu_hw) = &hw.dgpu else {
         return;
     };
@@ -1274,16 +1372,66 @@ mod tests {
         let hw = HardwareInfo::detect();
         let reports = apply_profile("ultra-eco", profile, &hw, &ctx).unwrap();
         assert!(!reports.is_empty());
-        assert!(
-            reports
-                .iter()
-                .any(|r| r.target == RYZENADJ_BIN && r.outcome == KnobOutcome::DryRun)
-        );
+        assert!(reports.iter().all(|r| r.outcome != KnobOutcome::Applied));
+        if profile.ryzenadj.is_some() {
+            assert!(reports.iter().any(|r| r.target == RYZENADJ_BIN
+                && matches!(r.outcome, KnobOutcome::DryRun | KnobOutcome::Skipped)));
+        }
     }
 
     #[test]
     fn evaluate_auto_respects_manual_until_critical_or_ac_change() {
-        let cfg = default_config();
+        use crate::config::default_config_for_hw;
+        use crate::hardware::{CpuVendor, DGpuDevice, GpuDevice};
+
+        let hybrid_hw = HardwareInfo {
+            machine_name: "Hybrid Laptop".to_string(),
+            cpu_vendor: CpuVendor::Amd,
+            cpu_model: "AMD Ryzen".to_string(),
+            cpu_min_khz: Some(400_000),
+            cpu_max_khz: Some(5_000_000),
+            cpu_base_khz: None,
+            cpu_lowest_nonlinear_khz: None,
+            boost_knob: None,
+            intel_rapl_dir: None,
+            platform_profile_choices: Vec::new(),
+            ac_supply_path: None,
+            battery_supply_path: None,
+            gpu_topology: GpuTopology::Hybrid,
+            igpu: Some(GpuDevice {
+                pci_addr: "0000:06:00.0".to_string(),
+                vendor_id: "1002".to_string(),
+                device_id: "1900".to_string(),
+                driver: Some("amdgpu".to_string()),
+                drm_card: Some("card1".to_string()),
+                drm_render: Some("renderD128".to_string()),
+                display_name: "AMD Radeon".to_string(),
+            }),
+            dgpu: Some(DGpuDevice {
+                gpu: GpuDevice {
+                    pci_addr: "0000:01:00.0".to_string(),
+                    vendor_id: "10de".to_string(),
+                    device_id: "28a0".to_string(),
+                    driver: Some("nvidia".to_string()),
+                    drm_card: Some("card0".to_string()),
+                    drm_render: Some("renderD129".to_string()),
+                    display_name: "NVIDIA RTX".to_string(),
+                },
+                audio_pci_addr: Some("0000:01:00.1".to_string()),
+                parent_bridge_addr: Some("0000:00:01.1".to_string()),
+                is_nvidia: true,
+            }),
+            wifi_devices: Vec::new(),
+            internal_output: Some("eDP-1".to_string()),
+            internal_refresh_rates: vec![60, 144],
+            cpu_temp_source: None,
+            apu_power_hwmon: None,
+            fan_hwmon: None,
+            fan_pwm_path: None,
+            fan_pwm_enable_path: None,
+            backlight_dir: None,
+        };
+        let cfg = default_config_for_hw(&hybrid_hw);
         let manual_bat = RuntimeState {
             active_profile: "ultra-eco".to_string(),
             source: ApplySource::Manual,
@@ -1486,5 +1634,131 @@ mod tests {
         assert!(protected.iter().any(|h| h.comm == "umbriel"));
         assert!(protected.iter().any(|h| h.comm == "noctalia"));
         assert!(protected.iter().any(|h| h.comm == "Xwayland"));
+    }
+
+    #[test]
+    fn single_gpu_modes_skip_all_dual_gpu_knobs_safely() {
+        use crate::config::{IGpuConfig, PciPmControl, WmConfig};
+        use crate::hardware::{CpuVendor, DGpuDevice, GpuDevice};
+
+        let aggressive_profile = Profile {
+            description: Some("Aggressive hybrid battery profile".to_string()),
+            igpu: Some(IGpuConfig {
+                dpm_level: Some("low".to_string()),
+                dpm_state: Some("battery".to_string()),
+                panel_power_savings: Some(2),
+            }),
+            dgpu: Some(DGpuConfig {
+                rtd3_runtime_pm: Some(PciPmControl::Auto),
+                force_sleep: Some(true),
+                protected_processes: None,
+                pci_remove_on_fail: Some(true),
+            }),
+            wm: Some(WmConfig {
+                enabled: Some(true),
+                compositor: Some("niri".to_string()),
+                detach_dgpu_outputs: Some(true),
+                refresh_rate_hz: None,
+                output_name: None,
+                gpu_env: Some("igpu".to_string()),
+                visual_effects: None,
+            }),
+            ..Profile::default()
+        };
+
+        let discrete_hw = HardwareInfo {
+            machine_name: "Discrete-Only PC".to_string(),
+            cpu_vendor: CpuVendor::Amd,
+            cpu_model: "AMD Ryzen 7 7800X3D".to_string(),
+            cpu_min_khz: None,
+            cpu_max_khz: None,
+            cpu_base_khz: None,
+            cpu_lowest_nonlinear_khz: None,
+            boost_knob: None,
+            intel_rapl_dir: None,
+            platform_profile_choices: Vec::new(),
+            ac_supply_path: None,
+            battery_supply_path: None,
+            gpu_topology: GpuTopology::DiscreteOnly,
+            igpu: None,
+            dgpu: Some(DGpuDevice {
+                gpu: GpuDevice {
+                    pci_addr: "0000:01:00.0".to_string(),
+                    vendor_id: "10de".to_string(),
+                    device_id: "2704".to_string(),
+                    driver: Some("nvidia".to_string()),
+                    drm_card: Some("card0".to_string()),
+                    drm_render: Some("renderD128".to_string()),
+                    display_name: "NVIDIA RTX 4080".to_string(),
+                },
+                audio_pci_addr: Some("0000:01:00.1".to_string()),
+                parent_bridge_addr: Some("0000:00:01.1".to_string()),
+                is_nvidia: true,
+            }),
+            wifi_devices: Vec::new(),
+            internal_output: None,
+            internal_refresh_rates: Vec::new(),
+            cpu_temp_source: None,
+            apu_power_hwmon: None,
+            fan_hwmon: None,
+            fan_pwm_path: None,
+            fan_pwm_enable_path: None,
+            backlight_dir: None,
+        };
+
+        let ctx = ApplyContext {
+            source: ApplySource::Manual,
+            mode: ApplyMode::DryRun,
+            force_mode: ForceMode::Force,
+            notify_mode: NotifyMode::Off,
+            active_workload: None,
+            last_workload_epoch: None,
+        };
+
+        let reports = apply_profile("ultra-eco", &aggressive_profile, &discrete_hw, &ctx).unwrap();
+        for expected_skip in [
+            "igpu:dpm",
+            "panel_power_savings",
+            "dgpu:rtd3_runtime_pm",
+            "wm-hook:detach-dgpu-outputs",
+            "wm-hook:set-gpu-env",
+            "dgpu:force_sleep",
+        ] {
+            let found = reports.iter().find(|r| r.target == expected_skip);
+            assert!(
+                found.is_some_and(|r| r.outcome == KnobOutcome::Skipped),
+                "expected {expected_skip} to be Skipped on discrete-only, got {reports:?}"
+            );
+        }
+        assert!(
+            !reports.iter().any(|r| r.target == "dgpu:force_kill"),
+            "force_kill must never be scheduled on discrete-only"
+        );
+
+        let mut uma_hw = discrete_hw.clone();
+        uma_hw.gpu_topology = GpuTopology::IntegratedOnly;
+        uma_hw.dgpu = None;
+        uma_hw.igpu = Some(GpuDevice {
+            pci_addr: "0000:06:00.0".to_string(),
+            vendor_id: "1002".to_string(),
+            device_id: "1900".to_string(),
+            driver: Some("amdgpu".to_string()),
+            drm_card: Some("card0".to_string()),
+            drm_render: Some("renderD128".to_string()),
+            display_name: "AMD Radeon GPU".to_string(),
+        });
+        let uma_reports = apply_profile("ultra-eco", &aggressive_profile, &uma_hw, &ctx).unwrap();
+        for expected_skip in [
+            "dgpu:rtd3_runtime_pm",
+            "wm-hook:detach-dgpu-outputs",
+            "wm-hook:set-gpu-env",
+            "dgpu:force_sleep",
+        ] {
+            let found = uma_reports.iter().find(|r| r.target == expected_skip);
+            assert!(
+                found.is_some_and(|r| r.outcome == KnobOutcome::Skipped),
+                "expected {expected_skip} to be Skipped on UMA-only, got {uma_reports:?}"
+            );
+        }
     }
 }

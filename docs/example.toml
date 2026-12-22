@@ -7,6 +7,11 @@
 ac_profile = "ac-performance"   # Default profile on AC power
 bat_profile = "eco-work"        # Default profile on battery
 
+# GPU topology mode. On single-GPU systems (discrete-only or UMA/iGPU-only),
+# dual-GPU rules (dgpu RTD3/force_sleep, detach_dgpu_outputs, gpu_env) are safely skipped.
+[gpu]
+mode = "auto"                   # "auto" | "hybrid" | "discrete_only" | "integrated_only"
+
 # Desktop notifications on profile switch (via wm-hook.sh).
 [notifications]
 enabled = true

@@ -83,13 +83,21 @@ local function buildTooltip(st, fan)
     if st.battery_power_w and st.ac_online == false then
         batStr = string.format("%s · %.1fW", batStr, st.battery_power_w)
     end
-    local dgpuStr = string.format(
-        "%s (%s)",
-        tostring(st.dgpu_power_state or "?"),
-        tostring(st.dgpu_runtime_status or "?")
-    )
-    if st.dgpu_smi_power_w then
-        dgpuStr = string.format("%s · %.1fW", dgpuStr, st.dgpu_smi_power_w)
+    local isHybrid = if st.is_hybrid ~= nil then st.is_hybrid == true else (st.has_dgpu ~= false)
+    local dgpuStr
+    if isHybrid then
+        dgpuStr = string.format(
+            "%s (%s)",
+            tostring(st.dgpu_power_state or "?"),
+            tostring(st.dgpu_runtime_status or "?")
+        )
+        if st.dgpu_smi_power_w then
+            dgpuStr = string.format("%s · %.1fW", dgpuStr, st.dgpu_smi_power_w)
+        end
+    else
+        dgpuStr = if st.dgpu_smi_power_w
+            then string.format("%.1fW (%s)", st.dgpu_smi_power_w, tostring(st.dgpu_smi_pstate or "?"))
+            else noctalia.tr("panel.dgpu_primary_active")
     end
     local pkgKey = if st.cpu_vendor == "Intel"
         then noctalia.tr("widget.tooltip_cpu_pkg")

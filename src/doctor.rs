@@ -5,7 +5,7 @@ use std::process::Command;
 
 use crate::config::{DEFAULT_CONFIG_PATH, resolve_user_config_dir};
 use crate::hardware::{CpuVendor, HardwareInfo, UNSTABLE_WIFI_DRIVERS};
-use crate::{apply, sysfs, telemetry};
+use crate::{apply, sysfs, telemetry, wm};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CheckLevel {
@@ -41,13 +41,30 @@ impl DiagnosticCheck {
 pub fn run_diagnostics(config_path: &Path, hw: &HardwareInfo) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
 
+    if hw.is_hybrid() {
+        checks.push(DiagnosticCheck::pass(
+            "GPU Topology",
+            hw.gpu_topology.display_label(),
+        ));
+    } else {
+        checks.push(DiagnosticCheck::pass(
+            "GPU Topology",
+            format!(
+                "{} — dual-GPU RTD3 checks skipped",
+                hw.gpu_topology.display_label()
+            ),
+        ));
+    }
+
     check_conflicting_service("tlp.service", "may conflict with pwrctl", &mut checks);
     check_conflicting_service(
         "power-profiles-daemon.service",
         "may conflict with pwrctl",
         &mut checks,
     );
-    if let Some(dgpu) = &hw.dgpu {
+    if hw.is_hybrid()
+        && let Some(dgpu) = &hw.dgpu
+    {
         if dgpu.is_nvidia {
             check_conflicting_service(
                 "nvidia-persistenced.service",
@@ -57,6 +74,8 @@ pub fn run_diagnostics(config_path: &Path, hw: &HardwareInfo) -> Vec<DiagnosticC
             check_nvidia_params(&mut checks);
         }
         check_dgpu_rtd3(dgpu, hw, &mut checks);
+    } else if !hw.is_hybrid() {
+        check_single_gpu_session_safety(hw, &mut checks);
     }
     check_aspm(&mut checks);
     check_cpu_driver(hw, &mut checks);
@@ -324,7 +343,7 @@ fn check_config_layers(config_path: &Path, hw: &HardwareInfo, checks: &mut Vec<D
     if config_path != Path::new(DEFAULT_CONFIG_PATH) {
         expected.insert(0, (config_path, "Explicit config"));
     }
-    if hw.dgpu.as_ref().is_some_and(|d| d.is_nvidia) {
+    if hw.is_hybrid() && hw.dgpu.as_ref().is_some_and(|d| d.is_nvidia) {
         expected.push((
             Path::new("/etc/modprobe.d/99-pwrctl-nvidia.conf"),
             "NVIDIA RTD3/S0ix modprobe",
@@ -361,5 +380,76 @@ fn check_config_layers(config_path: &Path, hw: &HardwareInfo, checks: &mut Vec<D
             "User profiles.d",
             format!("{} ({count} drop-in file(s))", u_dir.display()),
         ));
+    }
+}
+
+fn check_single_gpu_session_safety(hw: &HardwareInfo, checks: &mut Vec<DiagnosticCheck>) {
+    if let Some(pci_addr) = hw.primary_gpu_pci_addr() {
+        let ctrl_path = Path::new("/sys/bus/pci/devices")
+            .join(pci_addr)
+            .join("power/control");
+        match sysfs::read_trimmed(&ctrl_path).as_deref() {
+            Some("auto") => checks.push(DiagnosticCheck::warn(
+                format!("Primary GPU PM ({pci_addr})"),
+                "power/control=auto in single-GPU mode — run 'pwrctl auto' to restore 'on'",
+            )),
+            Some(val) => checks.push(DiagnosticCheck::pass(
+                format!("Primary GPU PM ({pci_addr})"),
+                format!("power/control={val} (protected from runtime suspend)"),
+            )),
+            None => {}
+        }
+    }
+
+    let Some(user_cfg_dir) = resolve_user_config_dir() else {
+        return;
+    };
+    let Some(config_root) = user_cfg_dir.parent() else {
+        return;
+    };
+    let Some(home_dir) = config_root.parent() else {
+        return;
+    };
+
+    let mut stale_env_files = Vec::new();
+    for path in wm::wm_setup_managed_paths(home_dir) {
+        if path.exists() {
+            stale_env_files.push(path.display().to_string());
+        }
+    }
+    if stale_env_files.is_empty() {
+        checks.push(DiagnosticCheck::pass(
+            "Wayland Single-GPU Env",
+            "no stale dual-GPU iGPU pinning files active",
+        ));
+    } else {
+        checks.push(DiagnosticCheck::warn(
+            "Wayland Single-GPU Env",
+            format!(
+                "active dual-GPU pinning file(s) found ({}) — may crash Wayland on single-GPU (run: pwrctl wm-setup --clean or pwrctl auto)",
+                stale_env_files.join(", ")
+            ),
+        ));
+    }
+
+    if let Some(pci_addr) = hw.primary_gpu_pci_addr() {
+        let niri_cfg = config_root.join("niri/config.kdl");
+        if let Ok(raw) = fs::read_to_string(&niri_cfg) {
+            let blocks_primary = raw.lines().any(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("//")
+                    && trimmed.contains("ignore-drm-device")
+                    && trimmed.contains(pci_addr)
+            });
+            if blocks_primary {
+                checks.push(DiagnosticCheck::warn(
+                    "Niri Single-GPU Safety",
+                    format!(
+                        "{} ignores your active primary GPU ({pci_addr}) — remove ignore-drm-device to prevent niri crash",
+                        niri_cfg.display()
+                    ),
+                ));
+            }
+        }
     }
 }

@@ -6,7 +6,7 @@ use std::{fs, thread};
 
 use serde::Serialize;
 
-use crate::hardware::{BoostKnob, HardwareInfo};
+use crate::hardware::{BoostKnob, GpuTopology, HardwareInfo};
 use crate::{apply, sysfs};
 
 const RAPL_CACHE_PATH: &str = "/tmp/pwrctl-rapl.state";
@@ -15,6 +15,8 @@ const RAPL_CACHE_PATH: &str = "/tmp/pwrctl-rapl.state";
 pub struct TelemetrySnapshot {
     machine_name: String,
     cpu_vendor: &'static str,
+    gpu_topology: &'static str,
+    is_hybrid: bool,
     has_dgpu: bool,
     dgpu_name: Option<String>,
     igpu_name: Option<String>,
@@ -151,6 +153,8 @@ pub fn collect_snapshot(hw: &HardwareInfo) -> TelemetrySnapshot {
     TelemetrySnapshot {
         machine_name: hw.machine_name.clone(),
         cpu_vendor: hw.cpu_vendor.as_str(),
+        gpu_topology: hw.gpu_topology.as_str(),
+        is_hybrid: hw.is_hybrid(),
         has_dgpu: hw.dgpu.is_some(),
         dgpu_name: hw.dgpu.as_ref().map(|d| d.gpu.display_name.clone()),
         igpu_name: hw.igpu.as_ref().map(|g| g.display_name.clone()),
@@ -288,18 +292,26 @@ fn read_avg_cpu_mhz() -> Option<f64> {
 }
 
 pub fn query_nvidia_smi_if_active(hw: &HardwareInfo, query_fields: &str) -> Option<String> {
+    if matches!(
+        hw.gpu_topology,
+        GpuTopology::IntegratedOnly | GpuTopology::None
+    ) {
+        return None;
+    }
     let dgpu = hw.dgpu.as_ref()?;
     if !dgpu.is_nvidia {
         return None;
     }
-    let rt_path = Path::new("/sys/bus/pci/devices")
-        .join(&dgpu.gpu.pci_addr)
-        .join("power/runtime_status");
-    // Calling nvidia-smi without active clients resets the RTD3 idle timer.
-    if sysfs::read_trimmed(&rt_path).as_deref() != Some("active")
-        || !apply::has_active_dgpu_clients(hw)
-    {
-        return None;
+    if hw.is_hybrid() {
+        let rt_path = Path::new("/sys/bus/pci/devices")
+            .join(&dgpu.gpu.pci_addr)
+            .join("power/runtime_status");
+        // Calling nvidia-smi without active clients resets the RTD3 idle timer in Hybrid mode.
+        if sysfs::read_trimmed(&rt_path).as_deref() != Some("active")
+            || !apply::has_active_dgpu_clients(hw)
+        {
+            return None;
+        }
     }
     let out = Command::new("nvidia-smi")
         .args([
@@ -425,26 +437,39 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
 
     if snap.has_dgpu {
         let dgpu_label = snap.dgpu_name.as_deref().unwrap_or("dGPU");
-        let dgpu_d = snap.dgpu_power_state.as_deref().unwrap_or("N/A");
-        let dgpu_rt = snap.dgpu_runtime_status.as_deref().unwrap_or("N/A");
-        let aud_ctrl = snap.dgpu_audio_control.as_deref().unwrap_or("N/A");
-        let _ = write!(out, "dGPU      : {dgpu_label} | {dgpu_d} ({dgpu_rt}) | ");
-        match (
-            dgpu_rt,
-            snap.dgpu_smi_power_w,
-            snap.dgpu_smi_pstate.as_deref(),
-        ) {
-            ("suspended", _, _) => out.push_str("0.00 W (sleeping)"),
-            (_, Some(w), Some(ps)) => {
-                let _ = write!(out, "{w:.2} W ({ps})");
+        if snap.is_hybrid {
+            let dgpu_d = snap.dgpu_power_state.as_deref().unwrap_or("N/A");
+            let dgpu_rt = snap.dgpu_runtime_status.as_deref().unwrap_or("N/A");
+            let aud_ctrl = snap.dgpu_audio_control.as_deref().unwrap_or("N/A");
+            let _ = write!(out, "dGPU      : {dgpu_label} | {dgpu_d} ({dgpu_rt}) | ");
+            match (
+                dgpu_rt,
+                snap.dgpu_smi_power_w,
+                snap.dgpu_smi_pstate.as_deref(),
+            ) {
+                ("suspended", _, _) => out.push_str("0.00 W (sleeping)"),
+                (_, Some(w), Some(ps)) => {
+                    let _ = write!(out, "{w:.2} W ({ps})");
+                }
+                (_, Some(w), None) => {
+                    let _ = write!(out, "{w:.2} W");
+                }
+                ("active", None, _) => out.push_str("idling -> D3cold"),
+                _ => out.push_str("N/A"),
             }
-            (_, Some(w), None) => {
-                let _ = write!(out, "{w:.2} W");
+            let _ = writeln!(out, " | Audio PM={aud_ctrl}");
+        } else {
+            let _ = write!(out, "dGPU      : {dgpu_label} (primary, discrete-only) | ");
+            match (snap.dgpu_smi_power_w, snap.dgpu_smi_pstate.as_deref()) {
+                (Some(w), Some(ps)) => {
+                    let _ = writeln!(out, "{w:.2} W ({ps})");
+                }
+                (Some(w), None) => {
+                    let _ = writeln!(out, "{w:.2} W");
+                }
+                _ => out.push_str("active\n"),
             }
-            ("active", None, _) => out.push_str("idling -> D3cold"),
-            _ => out.push_str("N/A"),
         }
-        let _ = writeln!(out, " | Audio PM={aud_ctrl}");
     }
 
     if let Some(fx) = snap.visual_effects {
@@ -472,6 +497,8 @@ pub fn format_snapshot(snap: &TelemetrySnapshot) -> String {
 struct SnapshotJson<'a> {
     machine_name: &'a str,
     cpu_vendor: &'a str,
+    gpu_topology: &'a str,
+    is_hybrid: bool,
     has_dgpu: bool,
     dgpu_name: Option<&'a str>,
     igpu_name: Option<&'a str>,
@@ -507,6 +534,8 @@ pub fn format_snapshot_json(snap: &TelemetrySnapshot) -> String {
     let payload = SnapshotJson {
         machine_name: &snap.machine_name,
         cpu_vendor: snap.cpu_vendor,
+        gpu_topology: snap.gpu_topology,
+        is_hybrid: snap.is_hybrid,
         has_dgpu: snap.has_dgpu,
         dgpu_name: snap.dgpu_name.as_deref(),
         igpu_name: snap.igpu_name.as_deref(),
@@ -579,5 +608,56 @@ mod tests {
 
         let wrapped = compute_rapl_watts(95_000_000, 5_000_000, Some(100_000_000), 1_000_000_000);
         assert_eq!(wrapped, Some(10.0));
+    }
+
+    #[test]
+    fn discrete_only_snapshot_omits_d3cold_and_exposes_topology_in_json() {
+        let snap = TelemetrySnapshot {
+            machine_name: "Desktop PC".to_string(),
+            cpu_vendor: "AMD",
+            gpu_topology: "discrete_only",
+            is_hybrid: false,
+            has_dgpu: true,
+            dgpu_name: Some("NVIDIA GeForce RTX 4080".to_string()),
+            igpu_name: None,
+            active_profile: Some("ac-performance".to_string()),
+            profile_source: Some("auto"),
+            active_workload: None,
+            ac_online: Some(true),
+            battery_status: None,
+            battery_capacity_pct: None,
+            battery_power_w: None,
+            battery_remaining_hours: None,
+            platform_profile: None,
+            cpu_governor: Some("powersave".to_string()),
+            cpu_epp: Some("balance_performance".to_string()),
+            cpu_boost: Some(true),
+            cpu_min_khz: Some(400_000),
+            cpu_max_khz: Some(5_050_000),
+            cpu_avg_cur_mhz: Some(3600.0),
+            cpu_temp_c: Some(48.0),
+            apu_power_w: None,
+            igpu_temp_c: None,
+            igpu_freq_mhz: None,
+            fan1_rpm: None,
+            fan2_rpm: None,
+            dgpu_power_state: Some("D0".to_string()),
+            dgpu_runtime_status: Some("active".to_string()),
+            dgpu_audio_control: Some("on".to_string()),
+            dgpu_smi_power_w: Some(18.5),
+            dgpu_smi_pstate: Some("P8".to_string()),
+            visual_effects: Some(true),
+            pcie_aspm: Some("default".to_string()),
+            audio_power_save: Some("0".to_string()),
+        };
+
+        let human = format_snapshot(&snap);
+        assert!(human.contains("NVIDIA GeForce RTX 4080 (primary, discrete-only) | 18.50 W (P8)"));
+        assert!(!human.contains("D3cold"));
+
+        let json = format_snapshot_json(&snap);
+        assert!(json.contains("\"gpu_topology\": \"discrete_only\""));
+        assert!(json.contains("\"is_hybrid\": false"));
+        assert!(json.contains("\"has_dgpu\": true"));
     }
 }

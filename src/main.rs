@@ -41,7 +41,10 @@ fn main() {
 
 fn run() -> Result<(), PwrctlError> {
     let args = Cli::parse();
-    let hw = HardwareInfo::detect();
+    let detected_hw = HardwareInfo::detect();
+    let gpu_cfg = config::load_gpu_config(&args.config);
+    let effective_topology = config::resolve_effective_topology(&detected_hw, &gpu_cfg);
+    let hw = detected_hw.with_gpu_topology(effective_topology);
 
     match &args.command {
         CommandKind::Apply {
@@ -108,9 +111,17 @@ fn run() -> Result<(), PwrctlError> {
                 force_mode,
             ) {
                 AutoDecision::KeepManual { profile } => {
+                    let sync_reports = wm::sync_wayland_gpu_env(hw.gpu_topology, mode);
+                    if !sync_reports.is_empty() {
+                        print_apply_reports(&profile, ApplySource::Auto, mode, &sync_reports);
+                    }
                     println!("Keeping manual profile '{profile}' (no overriding trigger matched)");
                 }
                 AutoDecision::AlreadyActive { profile } => {
+                    let sync_reports = wm::sync_wayland_gpu_env(hw.gpu_topology, mode);
+                    if !sync_reports.is_empty() {
+                        print_apply_reports(&profile, ApplySource::Auto, mode, &sync_reports);
+                    }
                     println!("Profile '{profile}' is already active (no changes needed)");
                 }
                 AutoDecision::Apply {
@@ -256,8 +267,8 @@ fn run() -> Result<(), PwrctlError> {
                 print!("{}", format_hw_info_human(&hw));
             }
         }
-        CommandKind::WmSetup { apply } => {
-            wm::run_wm_setup(*apply, &hw)?;
+        CommandKind::WmSetup { apply, clean } => {
+            wm::run_wm_setup(*apply, *clean, &hw)?;
         }
         CommandKind::InitConfig {
             system,
@@ -531,6 +542,7 @@ fn format_hw_info_human(hw: &HardwareInfo) -> String {
             max_k as f64 / 1000.0
         );
     }
+    let _ = writeln!(out, "GPU Mode  : {}", hw.gpu_topology.display_label());
     if let Some(igpu) = &hw.igpu {
         let _ = writeln!(
             out,
@@ -540,19 +552,28 @@ fn format_hw_info_human(hw: &HardwareInfo) -> String {
             igpu.pci_addr,
             igpu.drm_card.as_deref().unwrap_or("-")
         );
+    } else if hw.gpu_topology == crate::hardware::GpuTopology::DiscreteOnly {
+        out.push_str("iGPU      : None (discrete-only)\n");
     }
     if let Some(dgpu) = &hw.dgpu {
+        let role_tag = if hw.is_hybrid() {
+            ""
+        } else {
+            "primary, single-GPU, "
+        };
         let _ = writeln!(
             out,
-            "dGPU      : {} ({}, pci={}, audio={}, bridge={})",
+            "dGPU      : {} ({role_tag}{}, pci={}, audio={}, bridge={})",
             dgpu.gpu.display_name,
             dgpu.gpu.vk_device_id(),
             dgpu.gpu.pci_addr,
             dgpu.audio_pci_addr.as_deref().unwrap_or("-"),
             dgpu.parent_bridge_addr.as_deref().unwrap_or("-")
         );
+    } else if hw.igpu.is_some() {
+        out.push_str("dGPU      : None (UMA/iGPU-only)\n");
     } else {
-        out.push_str("dGPU      : None (iGPU-only)\n");
+        out.push_str("dGPU      : None\n");
     }
     let backlight_name = hw
         .backlight_dir
@@ -610,6 +631,8 @@ struct HwInfoJson<'a> {
     machine_name: &'a str,
     cpu_vendor: &'a str,
     cpu_model: &'a str,
+    gpu_topology: &'a str,
+    is_hybrid: bool,
     igpu: Option<String>,
     dgpu: Option<String>,
     internal_output: &'a str,
@@ -621,6 +644,8 @@ fn format_hw_info_json(hw: &HardwareInfo) -> String {
         machine_name: &hw.machine_name,
         cpu_vendor: hw.cpu_vendor.as_str(),
         cpu_model: &hw.cpu_model,
+        gpu_topology: hw.gpu_topology.as_str(),
+        is_hybrid: hw.is_hybrid(),
         igpu: hw
             .igpu
             .as_ref()

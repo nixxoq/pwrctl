@@ -227,14 +227,24 @@ local function buildTelemetryCard(st)
         then string.format("%s/%s RPM", tostring(st.fan1_rpm or "?"), tostring(st.fan2_rpm or "?"))
         else ""
 
+    local isHybrid = if st.is_hybrid ~= nil then st.is_hybrid == true else (st.has_dgpu ~= false)
     local dgpuState = tostring(st.dgpu_power_state or "?")
     local dgpuRt = tostring(st.dgpu_runtime_status or "?")
-    local dgpuVal = if dgpuRt == "suspended"
-        then noctalia.tr("panel.dgpu_sleeping")
-        elseif st.dgpu_smi_power_w then string.format("%s · %.2f W (%s)", dgpuState, st.dgpu_smi_power_w, tostring(st.dgpu_smi_pstate or "?"))
-        elseif dgpuRt == "active" then string.format("%s · %s", dgpuState, noctalia.tr("panel.dgpu_idling"))
-        else string.format("%s (%s)", dgpuState, dgpuRt)
-    local dgpuColor = if dgpuRt == "suspended" then "primary" else "warning"
+    local dgpuVal
+    local dgpuColor
+    if isHybrid then
+        dgpuVal = if dgpuRt == "suspended"
+            then noctalia.tr("panel.dgpu_sleeping")
+            elseif st.dgpu_smi_power_w then string.format("%s · %.2f W (%s)", dgpuState, st.dgpu_smi_power_w, tostring(st.dgpu_smi_pstate or "?"))
+            elseif dgpuRt == "active" then string.format("%s · %s", dgpuState, noctalia.tr("panel.dgpu_idling"))
+            else string.format("%s (%s)", dgpuState, dgpuRt)
+        dgpuColor = if dgpuRt == "suspended" then "primary" else "warning"
+    else
+        dgpuVal = if st.dgpu_smi_power_w
+            then string.format("%.2f W (%s)", st.dgpu_smi_power_w, tostring(st.dgpu_smi_pstate or "?"))
+            else noctalia.tr("panel.dgpu_primary_active")
+        dgpuColor = "on_surface"
+    end
 
     local facts = {}
     if st.has_dgpu ~= false then
@@ -419,7 +429,10 @@ local function buildProfilesCard(st, groups)
             end,
         }),
     }
-    if not st or st.has_dgpu ~= false then
+    local showFreeze = if st and st.is_hybrid ~= nil
+        then st.is_hybrid == true
+        else (not st or st.has_dgpu ~= false)
+    if showFreeze then
         table.insert(actionRow, ui.button({
             text = noctalia.tr("panel.freeze_dgpu"),
             glyph = "snowflake",

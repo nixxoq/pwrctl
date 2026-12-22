@@ -68,11 +68,14 @@ pub enum CommandKind {
         #[arg(long)]
         json: bool,
     },
-    /// Generate iGPU-first environment.d & compositor config for Wayland WMs.
+    /// Generate iGPU-first environment.d & compositor config for Wayland WMs (Hybrid dual-GPU only).
     WmSetup {
         /// Write ~/.config/environment.d/90-pwrctl-igpu.conf and umbriel drop-in.
         #[arg(long)]
         apply: bool,
+        /// Remove pwrctl-managed iGPU pinning files (safe cleanup for single-GPU / MUX switches).
+        #[arg(long)]
+        clean: bool,
     },
     /// Generate a hardware-customized profiles.toml template (defaults to ~/.config/pwrctl/profiles.toml).
     InitConfig {

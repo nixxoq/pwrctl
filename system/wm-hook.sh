@@ -207,6 +207,12 @@ set_gpu_env() {
     esac
 }
 
+clear_gpu_env() {
+    if systemctl --user show-environment 2>/dev/null | grep -q '^MESA_VK_DEVICE_SELECT='; then
+        set_gpu_env auto
+    fi
+}
+
 set_desktop_animations() {
     local enabled="$1"
     if command -v gsettings >/dev/null 2>&1; then
@@ -405,6 +411,9 @@ case "$cmd" in
     set-gpu-env)
         set_gpu_env "$@"
         ;;
+    clear-gpu-env)
+        clear_gpu_env
+        ;;
     set-effects)
         set_effects "$@"
         ;;
@@ -412,7 +421,7 @@ case "$cmd" in
         send_notify "$@"
         ;;
     *)
-        printf 'usage: %s {detach-dgpu-outputs|set-refresh|set-gpu-env|set-effects|notify} ...\n' "$0" >&2
+        printf 'usage: %s {detach-dgpu-outputs|set-refresh|set-gpu-env|clear-gpu-env|set-effects|notify} ...\n' "$0" >&2
         exit 2
         ;;
 esac

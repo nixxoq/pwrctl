@@ -5,17 +5,44 @@ use std::{env, fmt, fs};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PwrctlError;
-use crate::hardware::{CpuVendor, HardwareInfo, UNSTABLE_WIFI_DRIVERS};
+use crate::hardware::{CpuVendor, GpuTopology, HardwareInfo, UNSTABLE_WIFI_DRIVERS};
 use crate::wm;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/pwrctl/profiles.toml";
 
 const VALID_ASPM_POLICIES: [&str; 4] = ["default", "performance", "powersave", "powersupersave"];
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuModeOverride {
+    #[default]
+    Auto,
+    Hybrid,
+    DiscreteOnly,
+    IntegratedOnly,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuConfig {
+    #[serde(default)]
+    pub mode: GpuModeOverride,
+}
+
+pub fn resolve_effective_topology(hw: &HardwareInfo, cfg: &GpuConfig) -> GpuTopology {
+    match cfg.mode {
+        GpuModeOverride::Auto => hw.gpu_topology,
+        GpuModeOverride::Hybrid => GpuTopology::Hybrid,
+        GpuModeOverride::DiscreteOnly => GpuTopology::DiscreteOnly,
+        GpuModeOverride::IntegratedOnly => GpuTopology::IntegratedOnly,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub auto: AutoConfig,
+    #[serde(default)]
+    pub gpu: GpuConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]
@@ -289,8 +316,9 @@ struct ProfileTemplate<'a> {
 }
 
 fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>) -> Profile {
-    let is_amd_igpu = hw.igpu.as_ref().and_then(|g| g.driver.as_deref()) == Some("amdgpu");
-    let has_dgpu = hw.dgpu.is_some();
+    let is_amd_igpu = hw.gpu_topology != GpuTopology::DiscreteOnly
+        && hw.igpu.as_ref().and_then(|g| g.driver.as_deref()) == Some("amdgpu");
+    let is_hybrid = hw.is_hybrid();
     Profile {
         description: Some(spec.description),
         platform_profile: spec.platform_profile.map(ToString::to_string),
@@ -317,7 +345,7 @@ fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>
             dpm_state: Some(spec.igpu.1.to_string()),
             panel_power_savings: Some(spec.igpu.2),
         }),
-        dgpu: has_dgpu.then(|| DGpuConfig {
+        dgpu: is_hybrid.then(|| DGpuConfig {
             rtd3_runtime_pm: Some(PciPmControl::Auto),
             ..DGpuConfig::default()
         }),
@@ -339,7 +367,7 @@ fn build_profile(hw: &HardwareInfo, output_name: &str, spec: ProfileTemplate<'_>
             detach_dgpu_outputs: Some(spec.detach_dgpu),
             refresh_rate_hz: spec.refresh_hz,
             output_name: Some(output_name.to_string()),
-            gpu_env: spec.gpu_env.filter(|_| has_dgpu).map(ToString::to_string),
+            gpu_env: spec.gpu_env.filter(|_| is_hybrid).map(ToString::to_string),
             visual_effects: spec.visual_effects,
         }),
     }
@@ -355,7 +383,7 @@ fn pick_platform_profile<'a>(choices: &[String], preferred: &[&'a str]) -> Optio
         .find(|cand| choices.iter().any(|c| c == cand))
 }
 
-fn default_config_for_hw(hw: &HardwareInfo) -> Config {
+pub(crate) fn default_config_for_hw(hw: &HardwareInfo) -> Config {
     let min_khz = hw.cpu_min_khz.unwrap_or(400_000);
     let max_khz = hw.cpu_max_khz.unwrap_or(4_500_000);
     let ac_min_khz = hw.cpu_lowest_nonlinear_khz.unwrap_or(min_khz).min(max_khz);
@@ -373,6 +401,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
     let perf_plat =
         pick_platform_profile(&hw.platform_profile_choices, &["performance", "balanced"]);
 
+    let is_hybrid = hw.is_hybrid();
     let has_dgpu = hw.dgpu.is_some();
     let output_name = hw
         .internal_output
@@ -388,6 +417,12 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
     for (_, drv) in &hw.wifi_devices {
         if UNSTABLE_WIFI_DRIVERS.contains(&drv.as_str()) && !bat_excl_drivers.contains(drv) {
             bat_excl_drivers.push(drv.clone());
+        }
+    }
+    if let Some(drv) = hw.primary_gpu_driver() {
+        let drv_str = drv.to_string();
+        if !bat_excl_drivers.contains(&drv_str) {
+            bat_excl_drivers.push(drv_str);
         }
     }
     if let Some(igpu) = &hw.igpu
@@ -429,7 +464,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
                 exclude_drivers: bat_excl_drivers.clone(),
                 audio_save_sec: 1,
                 brightness_pct: 45,
-                detach_dgpu: has_dgpu,
+                detach_dgpu: is_hybrid,
                 refresh_hz: bat_refresh_hz,
                 gpu_env: Some("igpu"),
                 visual_effects: Some(false),
@@ -505,7 +540,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
             battery_above: None,
             temp_above_c: None,
             profile: "ultra-eco".to_string(),
-            force: Some(has_dgpu),
+            force: Some(is_hybrid),
             override_manual: Some(true),
         },
         TriggerRule {
@@ -532,6 +567,7 @@ fn default_config_for_hw(hw: &HardwareInfo) -> Config {
 
     Config {
         auto: AutoConfig::default(),
+        gpu: GpuConfig::default(),
         notifications: NotificationsConfig::default(),
         workload_detection: WorkloadDetectionConfig {
             detect_dgpu_busy: has_dgpu,
@@ -870,6 +906,7 @@ fn parse_isolated_profile_file(
     if let Ok(partial) = toml::from_str::<PartialConfig>(&raw)
         && (!partial.profiles.is_empty()
             || partial.auto.is_some()
+            || partial.gpu.is_some()
             || partial.notifications.is_some()
             || partial.workload_detection.is_some()
             || partial.triggers.is_some())
@@ -922,6 +959,36 @@ fn parse_isolated_profile_file(
     }
 }
 
+pub fn load_gpu_config(system_path: &Path) -> GpuConfig {
+    let mut gpu = GpuConfig::default();
+    let mut overlay_path = |path: &Path| {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Ok(partial) = toml::from_str::<PartialConfig>(&raw)
+            && let Some(pg) = partial.gpu
+        {
+            overlay_val(&mut gpu.mode, pg.mode);
+        }
+    };
+
+    if system_path != Path::new(DEFAULT_CONFIG_PATH) {
+        if system_path.exists() {
+            overlay_path(system_path);
+        }
+        return gpu;
+    }
+
+    if system_path.exists() {
+        overlay_path(system_path);
+    }
+    if let Some(user_dir) = resolve_user_config_dir() {
+        let user_main = user_dir.join("profiles.toml");
+        if user_main.exists() {
+            overlay_path(&user_main);
+        }
+    }
+    gpu
+}
+
 fn merge_toml_file(config: &mut Config, path: &Path) -> Result<(), PwrctlError> {
     let raw = fs::read_to_string(path).map_err(|source| PwrctlError::Io {
         path: path.to_path_buf(),
@@ -939,11 +1006,17 @@ fn merge_toml_file(config: &mut Config, path: &Path) -> Result<(), PwrctlError> 
 #[derive(Debug, Default, Deserialize)]
 struct PartialConfig {
     auto: Option<PartialAutoConfig>,
+    gpu: Option<PartialGpuConfig>,
     notifications: Option<PartialNotificationsConfig>,
     workload_detection: Option<PartialWorkloadDetectionConfig>,
     #[serde(default)]
     profiles: BTreeMap<String, Profile>,
     triggers: Option<Vec<TriggerRule>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PartialGpuConfig {
+    mode: Option<GpuModeOverride>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1034,6 +1107,9 @@ macro_rules! overlay_fields {
 fn merge_config(base: &mut Config, overlay: PartialConfig) {
     if let Some(auto) = overlay.auto {
         overlay_fields!(base.auto, auto => ac_profile, bat_profile);
+    }
+    if let Some(gpu) = overlay.gpu {
+        overlay_fields!(base.gpu, gpu => mode);
     }
     if let Some(notif) = overlay.notifications {
         overlay_fields!(base.notifications, notif => enabled);
@@ -1326,15 +1402,17 @@ pub fn generate_config_toml(hw: &HardwareInfo, rates: Option<RefreshRateSelectio
         }
     }
     let body = toml::to_string_pretty(&cfg).unwrap_or_default();
-    let dgpu_label = hw
-        .dgpu
-        .as_ref()
-        .map_or("None (iGPU-only)", |d| d.gpu.display_name.as_str());
+    let dgpu_label = match (&hw.dgpu, &hw.igpu) {
+        (Some(d), _) => d.gpu.display_name.as_str(),
+        (None, Some(_)) => "None (UMA/iGPU-only)",
+        (None, None) => "None",
+    };
     format!(
         "# Auto-generated pwrctl configuration\n\
-         # Machine : {}\n\
-         # CPU     : {} ({})\n\
-         # dGPU    : {}\n\
+         # Machine  : {}\n\
+         # CPU      : {} ({})\n\
+         # GPU Mode : {}\n\
+         # dGPU     : {}\n\
          #\n\
          # Layering order:\n\
          #   1. Built-in adaptive defaults\n\
@@ -1345,6 +1423,7 @@ pub fn generate_config_toml(hw: &HardwareInfo, rates: Option<RefreshRateSelectio
         hw.machine_name,
         hw.cpu_model,
         hw.cpu_vendor.as_str(),
+        hw.gpu_topology.display_label(),
         dgpu_label
     )
 }
@@ -1373,6 +1452,7 @@ mod tests {
             ],
             ac_supply_path: None,
             battery_supply_path: None,
+            gpu_topology: GpuTopology::Hybrid,
             igpu: Some(GpuDevice {
                 pci_addr: "0000:06:00.0".to_string(),
                 vendor_id: "1002".to_string(),
@@ -1426,6 +1506,7 @@ mod tests {
             ],
             ac_supply_path: None,
             battery_supply_path: None,
+            gpu_topology: GpuTopology::IntegratedOnly,
             igpu: Some(GpuDevice {
                 pci_addr: "0000:00:02.0".to_string(),
                 vendor_id: "8086".to_string(),
@@ -1448,9 +1529,55 @@ mod tests {
         }
     }
 
+    fn fixture_discrete_only_nvidia_hw() -> HardwareInfo {
+        HardwareInfo {
+            machine_name: "Test Discrete-Only PC".to_string(),
+            cpu_vendor: CpuVendor::Amd,
+            cpu_model: "AMD Ryzen 7 7800X3D".to_string(),
+            cpu_min_khz: Some(400_000),
+            cpu_max_khz: Some(5_050_000),
+            cpu_base_khz: None,
+            cpu_lowest_nonlinear_khz: None,
+            boost_knob: None,
+            intel_rapl_dir: None,
+            platform_profile_choices: Vec::new(),
+            ac_supply_path: None,
+            battery_supply_path: None,
+            gpu_topology: GpuTopology::DiscreteOnly,
+            igpu: None,
+            dgpu: Some(DGpuDevice {
+                gpu: GpuDevice {
+                    pci_addr: "0000:01:00.0".to_string(),
+                    vendor_id: "10de".to_string(),
+                    device_id: "2704".to_string(),
+                    driver: Some("nvidia".to_string()),
+                    drm_card: Some("card0".to_string()),
+                    drm_render: Some("renderD128".to_string()),
+                    display_name: "NVIDIA GeForce RTX 4080".to_string(),
+                },
+                audio_pci_addr: Some("0000:01:00.1".to_string()),
+                parent_bridge_addr: Some("0000:00:01.1".to_string()),
+                is_nvidia: true,
+            }),
+            wifi_devices: Vec::new(),
+            internal_output: None,
+            internal_refresh_rates: Vec::new(),
+            cpu_temp_source: None,
+            apu_power_hwmon: None,
+            fan_hwmon: None,
+            fan_pwm_path: None,
+            fan_pwm_enable_path: None,
+            backlight_dir: None,
+        }
+    }
+
     #[test]
-    fn generated_toml_validates_for_amd_and_intel_fixtures() {
-        for hw in [fixture_amd_nvidia_hw(), fixture_intel_igpu_hw()] {
+    fn generated_toml_validates_for_hybrid_uma_and_discrete_only_fixtures() {
+        for hw in [
+            fixture_amd_nvidia_hw(),
+            fixture_intel_igpu_hw(),
+            fixture_discrete_only_nvidia_hw(),
+        ] {
             let mut cfg = default_config_for_hw(&hw);
             let toml_str = generate_config_toml(&hw, None);
             let parsed: PartialConfig = toml::from_str(&toml_str).unwrap();
@@ -1461,6 +1588,57 @@ mod tests {
         assert_eq!(
             intel_cfg.profiles["ultra-eco"].platform_profile.as_deref(),
             Some("quiet")
+        );
+    }
+
+    #[test]
+    fn discrete_only_defaults_omit_dual_gpu_knobs_and_protect_driver() {
+        let hw = fixture_discrete_only_nvidia_hw();
+        let cfg = default_config_for_hw(&hw);
+
+        assert!(cfg.workload_detection.detect_dgpu_busy);
+        for name in ["ultra-eco", "eco-work", "ac-performance"] {
+            let p = &cfg.profiles[name];
+            assert!(p.dgpu.is_none(), "{name} should not emit [dgpu]");
+            let wm = p.wm.as_ref().unwrap();
+            assert_eq!(wm.detach_dgpu_outputs, Some(false));
+            assert!(wm.gpu_env.is_none());
+            let excl = p
+                .system
+                .as_ref()
+                .unwrap()
+                .pci_pm_exclude_drivers
+                .as_ref()
+                .unwrap();
+            assert!(
+                excl.iter().any(|d| d == "nvidia"),
+                "{name} must exclude primary nvidia driver from PCI runtime PM"
+            );
+        }
+        let crit = cfg
+            .triggers
+            .iter()
+            .find(|t| t.name == "critical-battery")
+            .unwrap();
+        assert_eq!(crit.force, Some(false));
+    }
+
+    #[test]
+    fn gpu_mode_override_parses_and_resolves_topology() {
+        let hw = fixture_amd_nvidia_hw();
+        let mut cfg = default_config_for_hw(&hw);
+        let over: PartialConfig = toml::from_str(
+            r#"
+[gpu]
+mode = "discrete_only"
+"#,
+        )
+        .unwrap();
+        merge_config(&mut cfg, over);
+        assert_eq!(cfg.gpu.mode, GpuModeOverride::DiscreteOnly);
+        assert_eq!(
+            resolve_effective_topology(&hw, &cfg.gpu),
+            GpuTopology::DiscreteOnly
         );
     }
 

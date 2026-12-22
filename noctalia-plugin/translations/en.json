@@ -60,6 +60,7 @@
     "cpu_thermal": "CPU Thermal",
     "dgpu_sleeping": "D3cold · 0.00 W (sleeping)",
     "dgpu_idling": "idling → D3cold",
+    "dgpu_primary_active": "active (primary)",
     "platform_aspm": "Platform / ASPM",
     "active_workload": "Active Workload",
     "profile_files": "Profile Files",

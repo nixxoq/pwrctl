@@ -1,6 +1,7 @@
 [Unit]
 Description=Apply pwrctl power profile based on AC/battery state
 After=multi-user.target
+Before=display-manager.service
 
 [Service]
 Type=oneshot

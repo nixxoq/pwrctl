@@ -39,6 +39,38 @@ impl BoostKnob {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuTopology {
+    Hybrid,
+    DiscreteOnly,
+    IntegratedOnly,
+    None,
+}
+
+impl GpuTopology {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuTopology::Hybrid => "hybrid",
+            GpuTopology::DiscreteOnly => "discrete_only",
+            GpuTopology::IntegratedOnly => "integrated_only",
+            GpuTopology::None => "none",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            GpuTopology::Hybrid => "Hybrid (iGPU + dGPU)",
+            GpuTopology::DiscreteOnly => "Discrete-only",
+            GpuTopology::IntegratedOnly => "Integrated-only (UMA)",
+            GpuTopology::None => "None",
+        }
+    }
+
+    pub fn is_hybrid(self) -> bool {
+        self == GpuTopology::Hybrid
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuDevice {
     pub pci_addr: String,
@@ -106,6 +138,7 @@ pub struct HardwareInfo {
     pub platform_profile_choices: Vec<String>,
     pub ac_supply_path: Option<PathBuf>,
     pub battery_supply_path: Option<PathBuf>,
+    pub gpu_topology: GpuTopology,
     pub igpu: Option<GpuDevice>,
     pub dgpu: Option<DGpuDevice>,
     pub wifi_devices: Vec<(String, String)>,
@@ -120,6 +153,64 @@ pub struct HardwareInfo {
 }
 
 impl HardwareInfo {
+    pub fn is_hybrid(&self) -> bool {
+        self.gpu_topology.is_hybrid()
+    }
+
+    pub fn with_gpu_topology(&self, topology: GpuTopology) -> Self {
+        let mut cloned = self.clone();
+        cloned.gpu_topology = topology;
+        cloned
+    }
+
+    /// PCI addresses of the primary/sole GPU (including sibling audio and parent bridge
+    /// for discrete cards) that must stay at `power/control=on` in single-GPU modes.
+    pub fn protected_primary_gpu_pci_addrs(&self) -> Vec<&str> {
+        let mut addrs = Vec::new();
+        match self.gpu_topology {
+            GpuTopology::DiscreteOnly => {
+                if let Some(dgpu) = &self.dgpu {
+                    addrs.extend(dgpu.pci_pm_addrs());
+                } else if let Some(igpu) = &self.igpu {
+                    addrs.push(igpu.pci_addr.as_str());
+                }
+            }
+            GpuTopology::IntegratedOnly => {
+                if let Some(igpu) = &self.igpu {
+                    addrs.push(igpu.pci_addr.as_str());
+                }
+            }
+            GpuTopology::Hybrid | GpuTopology::None => {}
+        }
+        addrs
+    }
+
+    pub fn primary_gpu_driver(&self) -> Option<&str> {
+        match self.gpu_topology {
+            GpuTopology::DiscreteOnly => self
+                .dgpu
+                .as_ref()
+                .and_then(|d| d.gpu.driver.as_deref())
+                .or_else(|| self.igpu.as_ref().and_then(|g| g.driver.as_deref())),
+            GpuTopology::IntegratedOnly | GpuTopology::Hybrid => {
+                self.igpu.as_ref().and_then(|g| g.driver.as_deref())
+            }
+            GpuTopology::None => None,
+        }
+    }
+
+    pub fn primary_gpu_pci_addr(&self) -> Option<&str> {
+        match self.gpu_topology {
+            GpuTopology::DiscreteOnly => self
+                .dgpu
+                .as_ref()
+                .map(|d| d.gpu.pci_addr.as_str())
+                .or_else(|| self.igpu.as_ref().map(|g| g.pci_addr.as_str())),
+            GpuTopology::IntegratedOnly => self.igpu.as_ref().map(|g| g.pci_addr.as_str()),
+            GpuTopology::Hybrid | GpuTopology::None => None,
+        }
+    }
+
     pub fn min_refresh_hz(&self) -> Option<u32> {
         self.internal_refresh_rates.first().copied()
     }
@@ -148,7 +239,7 @@ impl HardwareInfo {
         let intel_rapl_dir = detect_intel_rapl();
         let platform_profile_choices = sysfs::read_platform_profile_choices();
         let (ac_supply_path, battery_supply_path) = detect_power_supplies();
-        let (igpu, dgpu) = detect_gpus();
+        let (gpu_topology, igpu, dgpu) = detect_gpus(cpu_vendor);
         let wifi_devices = detect_wifi_devices();
         let internal_output = detect_internal_output();
         let internal_refresh_rates = detect_internal_refresh_rates(internal_output.as_deref());
@@ -173,6 +264,7 @@ impl HardwareInfo {
             platform_profile_choices,
             ac_supply_path,
             battery_supply_path,
+            gpu_topology,
             igpu,
             dgpu,
             wifi_devices,
@@ -271,7 +363,174 @@ fn detect_power_supplies() -> (Option<PathBuf>, Option<PathBuf>) {
     (ac, bat)
 }
 
-fn detect_gpus() -> (Option<GpuDevice>, Option<DGpuDevice>) {
+#[derive(Debug, Clone)]
+struct RawGpuCandidate {
+    gpu: GpuDevice,
+    boot_vga: bool,
+    has_internal_panel: bool,
+    has_connected_output: bool,
+    audio_pci_addr: Option<String>,
+    parent_bridge_addr: Option<String>,
+}
+
+fn is_root_bus_pci(pci_addr: &str) -> bool {
+    let mut parts = pci_addr.split(':');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(_), Some("00"), Some(_))
+    )
+}
+
+fn is_amd_apu_internal_bridge(bridge_bdf: &str) -> bool {
+    let mut parts = bridge_bdf.split(':');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(_), Some("00"), Some(dev_func)) if dev_func.starts_with("08.")
+    )
+}
+
+fn is_integrated_gpu_candidate(cpu_vendor: CpuVendor, cand: &RawGpuCandidate) -> bool {
+    match cand.gpu.vendor_id.as_str() {
+        // NVIDIA does not make x86 integrated GPUs.
+        "10de" => false,
+        // Intel iGPUs sit directly on root bus 00 without a PCIe bridge; Intel Arc dGPUs sit behind a bridge.
+        "8086" => is_root_bus_pci(&cand.gpu.pci_addr) && cand.parent_bridge_addr.is_none(),
+        // AMD APU iGPUs require an AMD CPU and live on root bus 00 or behind the internal NBIF bridge 00:08.x.
+        "1002" => {
+            cpu_vendor == CpuVendor::Amd
+                && (is_root_bus_pci(&cand.gpu.pci_addr)
+                    || cand
+                        .parent_bridge_addr
+                        .as_deref()
+                        .is_some_and(is_amd_apu_internal_bridge))
+        }
+        _ => false,
+    }
+}
+
+fn to_dgpu_device(cand: RawGpuCandidate) -> DGpuDevice {
+    let is_nvidia = cand.gpu.vendor_id == "10de";
+    DGpuDevice {
+        gpu: cand.gpu,
+        audio_pci_addr: cand.audio_pci_addr,
+        parent_bridge_addr: cand.parent_bridge_addr,
+        is_nvidia,
+    }
+}
+
+fn classify_gpus(
+    cpu_vendor: CpuVendor,
+    mut candidates: Vec<RawGpuCandidate>,
+) -> (GpuTopology, Option<GpuDevice>, Option<DGpuDevice>) {
+    if candidates.is_empty() {
+        return (GpuTopology::None, None, None);
+    }
+
+    if candidates.len() == 1 {
+        let only = candidates.remove(0);
+        return if is_integrated_gpu_candidate(cpu_vendor, &only) {
+            (GpuTopology::IntegratedOnly, Some(only.gpu), None)
+        } else {
+            (GpuTopology::DiscreteOnly, None, Some(to_dgpu_device(only)))
+        };
+    }
+
+    let igpu_idx = candidates
+        .iter()
+        .position(|c| is_integrated_gpu_candidate(cpu_vendor, c) && c.has_internal_panel)
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|c| is_integrated_gpu_candidate(cpu_vendor, c) && c.has_connected_output)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|c| is_integrated_gpu_candidate(cpu_vendor, c))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|c| c.gpu.vendor_id != "10de" && (c.has_internal_panel || c.boot_vga))
+        })
+        .or_else(|| candidates.iter().position(|c| c.gpu.vendor_id != "10de"));
+
+    let Some(igpu_idx) = igpu_idx else {
+        // Multiple discrete NVIDIA GPUs with no integrated GPU present.
+        let primary_idx = candidates
+            .iter()
+            .position(|c| c.has_internal_panel || c.has_connected_output || c.boot_vga)
+            .unwrap_or(0);
+        let primary = candidates.remove(primary_idx);
+        return (
+            GpuTopology::DiscreteOnly,
+            None,
+            Some(to_dgpu_device(primary)),
+        );
+    };
+
+    let dgpu_idx = candidates
+        .iter()
+        .enumerate()
+        .find(|(idx, c)| {
+            *idx != igpu_idx
+                && c.gpu.vendor_id == "10de"
+                && (c.has_connected_output || c.has_internal_panel || c.boot_vga)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .find(|(idx, c)| *idx != igpu_idx && c.gpu.vendor_id == "10de")
+        })
+        .or_else(|| {
+            candidates.iter().enumerate().find(|(idx, c)| {
+                *idx != igpu_idx && (c.has_connected_output || c.has_internal_panel || c.boot_vga)
+            })
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .find(|(idx, _)| *idx != igpu_idx)
+        })
+        .map(|(idx, _)| idx);
+
+    let mut igpu_cand = None;
+    let mut dgpu_cand = None;
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if idx == igpu_idx {
+            igpu_cand = Some(cand);
+        } else if Some(idx) == dgpu_idx {
+            dgpu_cand = Some(cand);
+        }
+    }
+
+    match (igpu_cand, dgpu_cand) {
+        (Some(ig), Some(dg)) => {
+            // If the discrete GPU drives the internal panel (MUX=Discrete with iGPU still
+            // visible) or is the only GPU with a connected display / boot_vga (desktop PC
+            // with iGPU enabled in BIOS but monitor plugged into dGPU), treat as DiscreteOnly.
+            let dgpu_is_primary_only = (dg.has_internal_panel && !ig.has_internal_panel)
+                || (dg.has_connected_output && !ig.has_connected_output && !ig.has_internal_panel)
+                || (dg.boot_vga
+                    && !ig.boot_vga
+                    && !ig.has_connected_output
+                    && !ig.has_internal_panel);
+            let topology = if dgpu_is_primary_only {
+                GpuTopology::DiscreteOnly
+            } else {
+                GpuTopology::Hybrid
+            };
+            (topology, Some(ig.gpu), Some(to_dgpu_device(dg)))
+        }
+        (Some(ig), None) => (GpuTopology::IntegratedOnly, Some(ig.gpu), None),
+        (None, Some(dg)) => (GpuTopology::DiscreteOnly, None, Some(to_dgpu_device(dg))),
+        (None, None) => (GpuTopology::None, None, None),
+    }
+}
+
+fn detect_gpus(cpu_vendor: CpuVendor) -> (GpuTopology, Option<GpuDevice>, Option<DGpuDevice>) {
     let mut candidates = Vec::new();
     for dev in sysfs::list_pci_devices() {
         let Some(cls) = sysfs::read_trimmed(&dev.join("class")) else {
@@ -297,10 +556,13 @@ fn detect_gpus() -> (Option<GpuDevice>, Option<DGpuDevice>) {
         let (drm_card, drm_render) = detect_drm_nodes(&dev);
         let boot_vga = sysfs::read_trimmed(&dev.join("boot_vga")).as_deref() == Some("1");
         let has_internal_panel = drm_card.as_deref().is_some_and(card_has_internal_connector);
+        let has_connected_output = drm_card.as_deref().is_some_and(card_has_connected_output);
+        let audio_pci_addr = find_sibling_audio_addr(&pci_addr);
+        let parent_bridge_addr = find_parent_bridge_addr(&dev);
         let display_name = resolve_gpu_display_name(&pci_addr, &vendor_id);
 
-        candidates.push((
-            GpuDevice {
+        candidates.push(RawGpuCandidate {
+            gpu: GpuDevice {
                 pci_addr,
                 vendor_id,
                 device_id,
@@ -309,50 +571,15 @@ fn detect_gpus() -> (Option<GpuDevice>, Option<DGpuDevice>) {
                 drm_render,
                 display_name,
             },
-            boot_vga || has_internal_panel,
-        ));
-    }
-
-    if candidates.is_empty() {
-        return (None, None);
-    }
-
-    let has_nvidia = candidates.iter().any(|(g, _)| g.vendor_id == "10de");
-    let igpu_idx = candidates
-        .iter()
-        .position(|(_, primary)| *primary)
-        .or_else(|| {
-            if has_nvidia {
-                candidates.iter().position(|(g, _)| g.vendor_id != "10de")
-            } else {
-                Some(0)
-            }
-        });
-
-    let mut igpu = None;
-    let mut dgpu_raw = None;
-    for (idx, (gpu, _)) in candidates.into_iter().enumerate() {
-        if Some(idx) == igpu_idx {
-            igpu = Some(gpu);
-        } else if dgpu_raw.is_none() {
-            dgpu_raw = Some(gpu);
-        }
-    }
-
-    let dgpu = dgpu_raw.map(|gpu| {
-        let dev_dir = Path::new("/sys/bus/pci/devices").join(&gpu.pci_addr);
-        let audio_pci_addr = find_sibling_audio_addr(&gpu.pci_addr);
-        let parent_bridge_addr = find_parent_bridge_addr(&dev_dir);
-        let is_nvidia = gpu.vendor_id == "10de";
-        DGpuDevice {
-            gpu,
+            boot_vga,
+            has_internal_panel,
+            has_connected_output,
             audio_pci_addr,
             parent_bridge_addr,
-            is_nvidia,
-        }
-    });
+        });
+    }
 
-    (igpu, dgpu)
+    classify_gpus(cpu_vendor, candidates)
 }
 
 fn strip_0x(s: &str) -> String {
@@ -394,6 +621,29 @@ fn card_has_internal_connector(card_name: &str) -> bool {
             .strip_prefix(card_name)
             .and_then(|rest| rest.strip_prefix('-'))
             && (conn.starts_with("eDP-") || conn.starts_with("LVDS-"))
+        {
+            let status = sysfs::read_trimmed(&entry.path().join("status"));
+            if status.as_deref() != Some("disconnected") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn card_has_connected_output(card_name: &str) -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if name
+            .strip_prefix(card_name)
+            .is_some_and(|rest| rest.starts_with('-'))
+            && sysfs::read_trimmed(&entry.path().join("status")).as_deref() == Some("connected")
         {
             return true;
         }
@@ -784,5 +1034,167 @@ HDMI-A-1 \"External\"
     2560x1440 px, 165.000000 Hz (preferred)
 ";
         assert_eq!(parse_wlr_randr_rates(sample, "eDP-1"), vec![60, 144]);
+    }
+
+    fn mk_candidate(
+        pci_addr: &str,
+        vendor_id: &str,
+        driver: &str,
+        boot_vga: bool,
+        has_internal_panel: bool,
+        has_connected_output: bool,
+        parent_bridge_addr: Option<&str>,
+    ) -> RawGpuCandidate {
+        RawGpuCandidate {
+            gpu: GpuDevice {
+                pci_addr: pci_addr.to_string(),
+                vendor_id: vendor_id.to_string(),
+                device_id: "1234".to_string(),
+                driver: Some(driver.to_string()),
+                drm_card: Some("card0".to_string()),
+                drm_render: Some("renderD128".to_string()),
+                display_name: format!("GPU {vendor_id}"),
+            },
+            boot_vga,
+            has_internal_panel,
+            has_connected_output,
+            audio_pci_addr: Some(format!("{}.1", pci_addr.rsplit_once('.').unwrap().0)),
+            parent_bridge_addr: parent_bridge_addr.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn classify_gpus_detects_hybrid_amd_plus_nvidia() {
+        let amd = mk_candidate(
+            "0000:06:00.0",
+            "1002",
+            "amdgpu",
+            true,
+            true,
+            true,
+            Some("0000:00:08.1"),
+        );
+        let nv = mk_candidate(
+            "0000:01:00.0",
+            "10de",
+            "nvidia",
+            false,
+            false,
+            false,
+            Some("0000:00:01.1"),
+        );
+        let (topo, igpu, dgpu) = classify_gpus(CpuVendor::Amd, vec![nv, amd]);
+        assert_eq!(topo, GpuTopology::Hybrid);
+        assert_eq!(igpu.unwrap().vendor_id, "1002");
+        assert!(dgpu.unwrap().is_nvidia);
+    }
+
+    #[test]
+    fn classify_gpus_detects_single_nvidia_as_discrete_only() {
+        for boot_vga in [true, false] {
+            let nv = mk_candidate(
+                "0000:01:00.0",
+                "10de",
+                "nvidia",
+                boot_vga,
+                boot_vga,
+                true,
+                Some("0000:00:01.1"),
+            );
+            let (topo, igpu, dgpu) = classify_gpus(CpuVendor::Amd, vec![nv]);
+            assert_eq!(topo, GpuTopology::DiscreteOnly);
+            assert!(igpu.is_none());
+            assert!(dgpu.unwrap().is_nvidia);
+        }
+    }
+
+    #[test]
+    fn classify_gpus_detects_uma_only_amd_and_intel() {
+        let amd_apu = mk_candidate(
+            "0000:06:00.0",
+            "1002",
+            "amdgpu",
+            true,
+            true,
+            true,
+            Some("0000:00:08.1"),
+        );
+        let (topo_amd, igpu_amd, dgpu_amd) = classify_gpus(CpuVendor::Amd, vec![amd_apu]);
+        assert_eq!(topo_amd, GpuTopology::IntegratedOnly);
+        assert!(igpu_amd.is_some());
+        assert!(dgpu_amd.is_none());
+
+        let intel_igpu = mk_candidate("0000:00:02.0", "8086", "i915", true, true, true, None);
+        let (topo_intel, igpu_intel, dgpu_intel) =
+            classify_gpus(CpuVendor::Intel, vec![intel_igpu]);
+        assert_eq!(topo_intel, GpuTopology::IntegratedOnly);
+        assert!(igpu_intel.is_some());
+        assert!(dgpu_intel.is_none());
+    }
+
+    #[test]
+    fn classify_gpus_detects_discrete_amd_card_on_peg_or_intel_cpu() {
+        let amd_peg = mk_candidate(
+            "0000:03:00.0",
+            "1002",
+            "amdgpu",
+            true,
+            false,
+            true,
+            Some("0000:00:01.1"),
+        );
+        let (topo1, igpu1, dgpu1) = classify_gpus(CpuVendor::Amd, vec![amd_peg.clone()]);
+        assert_eq!(topo1, GpuTopology::DiscreteOnly);
+        assert!(igpu1.is_none());
+        assert!(dgpu1.is_some());
+
+        let (topo2, igpu2, dgpu2) = classify_gpus(CpuVendor::Intel, vec![amd_peg]);
+        assert_eq!(topo2, GpuTopology::DiscreteOnly);
+        assert!(igpu2.is_none());
+        assert!(dgpu2.is_some());
+    }
+
+    #[test]
+    fn classify_gpus_detects_desktop_with_unused_igpu_and_monitor_on_dgpu_as_discrete_only() {
+        let ryzen_igpu = mk_candidate(
+            "0000:10:00.0",
+            "1002",
+            "amdgpu",
+            false,
+            false,
+            false,
+            Some("0000:00:08.1"),
+        );
+        let rtx = mk_candidate(
+            "0000:01:00.0",
+            "10de",
+            "nvidia",
+            true,
+            false,
+            true,
+            Some("0000:00:01.1"),
+        );
+        let (topo, igpu, dgpu) = classify_gpus(CpuVendor::Amd, vec![rtx, ryzen_igpu]);
+        assert_eq!(topo, GpuTopology::DiscreteOnly);
+        assert_eq!(igpu.unwrap().vendor_id, "1002");
+        assert!(dgpu.unwrap().is_nvidia);
+    }
+
+    #[test]
+    fn classify_gpus_detects_mux_discrete_with_visible_igpu_as_discrete_only() {
+        let igpu = mk_candidate("0000:00:02.0", "8086", "i915", false, false, false, None);
+        let dgpu = mk_candidate(
+            "0000:01:00.0",
+            "10de",
+            "nvidia",
+            true,
+            true,
+            true,
+            Some("0000:00:01.0"),
+        );
+        let (topo, ig, dg) = classify_gpus(CpuVendor::Intel, vec![igpu, dgpu]);
+        assert_eq!(topo, GpuTopology::DiscreteOnly);
+        assert!(ig.is_some());
+        assert!(dg.is_some());
     }
 }
